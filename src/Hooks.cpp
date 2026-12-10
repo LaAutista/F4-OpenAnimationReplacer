@@ -2379,6 +2379,16 @@ namespace
 	static std::shared_mutex s_bindingSlotBackupMutex;
 	static std::unordered_map<RE::hkaAnimation**, BindingSlotBackup> s_bindingSlotBackup;
 	static std::atomic<bool> s_anyEndedBackup{ false };  // some backup is marked playEnded: Update looks for the leftover
+	// The play a_clip installed is over: its clone, if still bound, is a leftover for whoever meets it.
+	static void DisownBackupsLocked(RE::hkbClipGenerator* a_clip)  // caller holds s_bindingSlotBackupMutex exclusively
+	{
+		for (auto& [slot, bs] : s_bindingSlotBackup) {
+			if (bs.clip != a_clip) continue;
+			bs.clip = nullptr;
+			bs.playEnded = true;
+			s_anyEndedBackup.store(true, std::memory_order_relaxed);
+		}
+	}
 	static void RecountEndedBackupsLocked()  // caller holds s_bindingSlotBackupMutex exclusively
 	{
 		bool any = false;
@@ -7871,6 +7881,11 @@ namespace
 		OAR_PERF_SCOPE(kActivate);
 		ForgetReservePlay(a_this);
 		ReloadTrace(a_this, "Activate (key before)");
+		{
+			// Whatever this generator address installed before belongs to a play that is over.
+			std::unique_lock bsLock(s_bindingSlotBackupMutex);
+			DisownBackupsLocked(a_this);
+		}
 		// A generator can be reused for a different graph/actor: forget the memoised owner.
 		{
 			std::unique_lock olock(s_clipOwnerMutex);
@@ -8862,23 +8877,27 @@ namespace
 		// memo are read: otherwise the re-key stays deferred "while our
 		// replacement occupies the slot" and the play runs the leftover
 		// unmanaged (3rd-person reloads, 2026-12-10). Written through this
-		// generator's own live slot; a failed restore keeps the mark.
+		// generator's own live slot; a failed restore keeps the mark. The
+		// generator that installed the clone is skipped while it still owns the
+		// record (a slot that only blinked mid-play); Activate and Deactivate
+		// give the record up.
 		if (s_anyEndedBackup.load(std::memory_order_relaxed)) {
 			if (auto** liveSlot = a_this->GetAnimationSlot(); liveSlot && *liveSlot) {
 				bool marked = false;
 				{
 					std::shared_lock bsLock(s_bindingSlotBackupMutex);
 					auto it = s_bindingSlotBackup.find(liveSlot);
-					marked = it != s_bindingSlotBackup.end() && it->second.playEnded;
+					marked = it != s_bindingSlotBackup.end() && it->second.playEnded && it->second.clip != a_this;
 				}
 				if (marked) {
 					bool restored = false;
 					{
 						std::unique_lock bsLock(s_bindingSlotBackupMutex);
 						auto it = s_bindingSlotBackup.find(liveSlot);
-						if (it != s_bindingSlotBackup.end() && it->second.playEnded) {
+						if (it != s_bindingSlotBackup.end() && it->second.playEnded && it->second.clip != a_this) {
 							if (*liveSlot != it->second.clone) {
 								s_bindingSlotBackup.erase(it);  // the slot moved on: nothing left to undo
+								RecountEndedBackupsLocked();
 							} else {
 								auto* cache = AnimationCache::GetSingleton();
 								auto* orig = cache->IsOurReplacement(*liveSlot) ? cache->GetOriginalFromReplacement(*liveSlot) : nullptr;
@@ -8886,10 +8905,10 @@ namespace
 									IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
 									*liveSlot = orig;
 									s_bindingSlotBackup.erase(it);
+									RecountEndedBackupsLocked();
 									restored = true;
 								}
 							}
-							RecountEndedBackupsLocked();
 						}
 					}
 					if (restored) {
@@ -9688,8 +9707,8 @@ namespace
 			// written from here - the remembered slot address may be dead. The
 			// play that installed through this generator is only marked as having
 			// lost its slot (at its end or by interruption); the next generator
-			// of that binding restores it through its own live slot (key
-			// backfill above). A play that gets its slot back is un-marked below.
+			// of that binding restores it through its own live slot (top of
+			// this hook). This generator itself never does while it owns the record.
 			{
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
 				for (auto& [slot, bs] : s_bindingSlotBackup) {
@@ -9698,15 +9717,6 @@ namespace
 			}
 			reserveScope.exit = "animation slot not ready";
 			return;
-		}
-		// The slot is live and holds the clone this generator installed: its
-		// play has not lost the slot after all.
-		{
-			std::unique_lock bsLock(s_bindingSlotBackupMutex);
-			if (auto it = s_bindingSlotBackup.find(animSlot); it != s_bindingSlotBackup.end() && it->second.clip == a_this && *animSlot == it->second.clone) {
-				it->second.playEnded = false;
-				RecountEndedBackupsLocked();
-			}
 		}
 
 		// Read original animation from map — uses GetValidOriginal which validates
@@ -11356,9 +11366,7 @@ namespace
 			// it installed. The restore below erases the entry it undoes.
 			{
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
-				for (auto& [slot, bs] : s_bindingSlotBackup) {
-					if (bs.clip == a_this) { bs.playEnded = true; s_anyEndedBackup.store(true, std::memory_order_relaxed); }
-				}
+				DisownBackupsLocked(a_this);
 			}
 			if (s_gameFullyLoaded.load()) {
 				if (auto** deactSlot = a_this->GetAnimationSlot(); deactSlot && *deactSlot) {
