@@ -2377,8 +2377,14 @@ namespace
 		bool playEnded{ false };                // that play lost its slot with the clone still installed (Update restores at the key backfill)
 	};
 	static std::shared_mutex s_bindingSlotBackupMutex;
-	static std::atomic<bool> s_anyEndedBackup{ false };  // some backup is marked playEnded: Update looks for the leftover
 	static std::unordered_map<RE::hkaAnimation**, BindingSlotBackup> s_bindingSlotBackup;
+	static std::atomic<bool> s_anyEndedBackup{ false };  // some backup is marked playEnded: Update looks for the leftover
+	static void RecountEndedBackupsLocked()  // caller holds s_bindingSlotBackupMutex exclusively
+	{
+		bool any = false;
+		for (auto& [slot, bs] : s_bindingSlotBackup) any = any || bs.playEnded;
+		s_anyEndedBackup.store(any, std::memory_order_relaxed);
+	}
 
 	// Track the active SubMod per clip for firing custom "on end" events at deactivation.
 	static std::shared_mutex s_activeSubModMutex;
@@ -4093,6 +4099,7 @@ void RestoreAllActiveReplacements()
 			restoredSlots++;
 		}
 		s_bindingSlotBackup.clear();
+		s_anyEndedBackup.store(false, std::memory_order_relaxed);
 	}
 	if (restoredSlots > 0) {
 		logger::info("[OAR-PreLoad] Restored {} surviving binding slots to game originals", restoredSlots);
@@ -4158,6 +4165,7 @@ void ClearClipRuntimeState()
 		// the old bindings (and thus these slot addresses) are being freed.
 		std::unique_lock lock(s_bindingSlotBackupMutex);
 		s_bindingSlotBackup.clear();
+		s_anyEndedBackup.store(false, std::memory_order_relaxed);
 	}
 	{
 		std::unique_lock lock(s_clipSuffixMutex);
@@ -8848,6 +8856,58 @@ namespace
 			cache->CaptureGameVtable(currentAnim);
 		}
 
+		// A clone left in the shared binding by a play that lost its slot (marked
+		// playEnded) is met by the next generator of that binding. Put the
+		// original back at its first Update with a live slot, before the key and
+		// memo are read: otherwise the re-key stays deferred "while our
+		// replacement occupies the slot" and the play runs the leftover
+		// unmanaged (3rd-person reloads, 2026-12-10). Written through this
+		// generator's own live slot; a failed restore keeps the mark.
+		if (s_anyEndedBackup.load(std::memory_order_relaxed)) {
+			if (auto** liveSlot = a_this->GetAnimationSlot(); liveSlot && *liveSlot) {
+				bool marked = false;
+				{
+					std::shared_lock bsLock(s_bindingSlotBackupMutex);
+					auto it = s_bindingSlotBackup.find(liveSlot);
+					marked = it != s_bindingSlotBackup.end() && it->second.playEnded;
+				}
+				if (marked) {
+					bool restored = false;
+					{
+						std::unique_lock bsLock(s_bindingSlotBackupMutex);
+						auto it = s_bindingSlotBackup.find(liveSlot);
+						if (it != s_bindingSlotBackup.end() && it->second.playEnded) {
+							if (*liveSlot != it->second.clone) {
+								s_bindingSlotBackup.erase(it);  // the slot moved on: nothing left to undo
+							} else {
+								auto* cache = AnimationCache::GetSingleton();
+								auto* orig = cache->IsOurReplacement(*liveSlot) ? cache->GetOriginalFromReplacement(*liveSlot) : nullptr;
+								if (orig && !IsBadReadPtr(orig, sizeof(uintptr_t)) &&
+									IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
+									*liveSlot = orig;
+									s_bindingSlotBackup.erase(it);
+									restored = true;
+								}
+							}
+							RecountEndedBackupsLocked();
+						}
+					}
+					if (restored) {
+						// Key and memo were decided while the leftover hid the slot: rebuild both
+						// below and make the graph poll look at this clip again.
+						{
+							std::unique_lock lock(s_clipSuffixMutex);
+							s_clipSuffixCache.erase(a_this);
+							s_clipMatchMemo.erase(a_this);
+						}
+						s_playerGraphPollGeneration.fetch_add(1, std::memory_order_release);
+						logger::info("[OAR] Restored the original left by an ended play (clipGen={:X})",
+							reinterpret_cast<uintptr_t>(a_this));
+					}
+				}
+			}
+		}
+
 		// Look up the cached suffix (cached during Activate when animationName is still valid).
 		// The match memo lives under the same lock: when it already says "no
 		// registration" for this suffix at the current generation, skip copying
@@ -8886,34 +8946,6 @@ namespace
 				s_clipMatchMemo.erase(a_this);  // suffix (re)set: re-decide
 			}
 			ReloadTrace(a_this, "Update backfilled key", suffix, true);
-		}
-
-		// A clone left in the shared binding by a play that lost its slot (marked
-		// playEnded) is met by the next generator of that binding. Put the
-		// original back at its first Update with a live slot, before any
-		// matching: otherwise the re-key stays deferred "while our replacement
-		// occupies the slot" and the play runs the leftover unmanaged
-		// (3rd-person reloads, 2026-12-10). Written through this generator's
-		// own live slot; a failed restore keeps the mark.
-		if (s_anyEndedBackup.load(std::memory_order_relaxed)) {
-			if (auto** liveSlot = a_this->GetAnimationSlot(); liveSlot && *liveSlot) {
-				std::unique_lock bsLock(s_bindingSlotBackupMutex);
-				if (auto it = s_bindingSlotBackup.find(liveSlot);
-					it != s_bindingSlotBackup.end() && it->second.playEnded && *liveSlot == it->second.clone) {
-					auto* cache = AnimationCache::GetSingleton();
-					auto* orig = cache->IsOurReplacement(*liveSlot) ? cache->GetOriginalFromReplacement(*liveSlot) : nullptr;
-					if (orig && !IsBadReadPtr(orig, sizeof(uintptr_t)) &&
-						IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
-						*liveSlot = orig;
-						s_bindingSlotBackup.erase(it);
-						logger::info("[OAR] Restored the original left by an ended play (clipGen={:X})",
-							reinterpret_cast<uintptr_t>(a_this));
-					}
-				}
-				bool any = false;
-				for (auto& [slot, bs] : s_bindingSlotBackup) any = any || bs.playEnded;
-				if (!any) s_anyEndedBackup.store(false, std::memory_order_relaxed);
-			}
 		}
 
 		if (!memoNoMatch && suffix.empty()) return;
@@ -9673,6 +9705,7 @@ namespace
 			std::unique_lock bsLock(s_bindingSlotBackupMutex);
 			if (auto it = s_bindingSlotBackup.find(animSlot); it != s_bindingSlotBackup.end() && it->second.clip == a_this && *animSlot == it->second.clone) {
 				it->second.playEnded = false;
+				RecountEndedBackupsLocked();
 			}
 		}
 
@@ -10493,6 +10526,7 @@ namespace
 							bs.original = originalAnim;
 							bs.clip = a_this;
 							bs.playEnded = false;
+							RecountEndedBackupsLocked();
 						}
 
 						// When playOnceFullBody is active, keep original triggers intact so the
@@ -11337,6 +11371,7 @@ namespace
 							{
 								std::unique_lock bsLock(s_bindingSlotBackupMutex);
 								s_bindingSlotBackup.erase(deactSlot);
+								RecountEndedBackupsLocked();
 							}
 							static std::atomic<int> s_deactRestoreLog{ 0 };
 							if (s_deactRestoreLog.fetch_add(1, std::memory_order_relaxed) < 30) {
