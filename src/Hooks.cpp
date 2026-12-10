@@ -7835,9 +7835,31 @@ namespace
 			// left by a play marked as ended (Update, slot-not-ready branch).
 			// Player graphs only, and never while the graph is being rebuilt:
 			// the async loader rewires this array on the IO thread then (same
-			// guard as the weapon-change teardown in Activate). Marked entries
-			// simply wait for a later, stable activation.
-			if (a_playerGraphIndex < 0 || PlayerAnimGraphIsRebuilding()) return;
+			// guard as the weapon-change teardown in Activate). The flags are
+			// read on the graph whose set is scanned (both player graphs are
+			// checked: PlayerAnimGraphIsRebuilding covers the cached one), and
+			// the sticky stamp covers the load that continues after the flags
+			// drop. Marked entries simply wait for a later, stable activation.
+			if (a_playerGraphIndex < 0) return;
+			{
+				bool rebuilding = PlayerAnimGraphIsRebuilding();
+				const auto graphAddr = reinterpret_cast<std::uintptr_t>(
+					playerManager->graph[static_cast<uint32_t>(a_playerGraphIndex)].get());
+				const auto hkGraph = IsBadReadPtr(reinterpret_cast<void*>(graphAddr), 0x378 + sizeof(void*)) ? 0 :
+					*reinterpret_cast<std::uintptr_t*>(graphAddr + 0x378);  // root hkbBehaviorGraph
+				if (!hkGraph || hkGraph < 0x10000 || IsBadReadPtr(reinterpret_cast<void*>(hkGraph), 0x1B0)) {
+					return bail("scanned graph unreadable");
+				}
+				if (*reinterpret_cast<const uint8_t*>(hkGraph + 0x1AC) != 0 ||
+					*reinterpret_cast<const uint8_t*>(hkGraph + 0x1AD) != 0) {
+					s_lastRebuildSeenSec.store(s_tfNowSec.load(std::memory_order_relaxed), std::memory_order_relaxed);
+					rebuilding = true;
+				}
+				if (rebuilding || (s_tfNowSec.load(std::memory_order_relaxed) -
+						s_lastRebuildSeenSec.load(std::memory_order_relaxed)) < 0.75f) {
+					return;
+				}
+			}
 			auto* cache = AnimationCache::GetSingleton();
 			std::unique_lock bsLock(s_bindingSlotBackupMutex);
 			for (int32_t i = 0; i < bindingCount; ++i) {
@@ -11323,6 +11345,15 @@ namespace
 			// leaving the clone is harmless.
 			// Runs after the annotation flush above, which needs the clone still
 			// in the slot for its duration read.
+			// A generator that goes away without a reachable slot (control gone
+			// after its last Update) leaves its clone behind unmarked; mark what
+			// it installed. The restore below erases the entry it undoes.
+			{
+				std::unique_lock bsLock(s_bindingSlotBackupMutex);
+				for (auto& [slot, bs] : s_bindingSlotBackup) {
+					if (bs.clip == a_this) bs.playEnded = true;
+				}
+			}
 			if (s_gameFullyLoaded.load()) {
 				if (auto** deactSlot = a_this->GetAnimationSlot(); deactSlot && *deactSlot) {
 					auto* deactCache = AnimationCache::GetSingleton();
