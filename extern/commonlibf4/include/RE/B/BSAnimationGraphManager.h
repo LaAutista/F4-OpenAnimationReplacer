@@ -28,6 +28,10 @@ namespace RE
 		};
 		static_assert(sizeof(DependentManagerSmartPtr) == 0x08);
 
+		// The game owns this object's teardown (reached through the vtable). Declared and never defined, so no
+		// compiler builds an implicit one, which would need the undefined BSAnimationGraphChannel (clang rejects it).
+		~BSAnimationGraphManager() override;
+
 		// members
 		BSTArray<BSTSmartPointer<BSAnimationGraphChannel>>     boundChannel;          // 10
 		BSTArray<BSTSmartPointer<BSAnimationGraphChannel>>     bumpedChannel;         // 28
