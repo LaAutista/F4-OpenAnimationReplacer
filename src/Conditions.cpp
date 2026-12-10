@@ -938,7 +938,7 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 	// with a loaded magazine (EFTPack AS VAL on 1.11.240: graph=0,
 	// weaponData=19), and "magazine not empty" could never pass. A zero from
 	// the graph is believed only where a value above zero was seen before from
-	// the same actor, weapon instance and view, i.e. the same graph. Until then
+	// the same actor, weapon instance, view and active graph. Until then
 	// the weapon's own count decides; in the last-round race the graph read
 	// exists for, that starts the replacement and the entry-grace
 	// re-evaluation in the Update hook ends it, as before that read existed.
@@ -947,13 +947,22 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 		{
 			RE::TESFormID actor, weapon;
 			const void* instance;
+			const void* graph;  // the actor's active behavior graph: a rebuilt graph starts untrusted
 			OARClipPerspective view;
 			bool operator==(const GraphAmmoSource&) const = default;
 		};
 		static std::mutex s_lock;
 		static GraphAmmoSource s_live{};  // last source whose graph value was above zero
 		static bool s_haveLive = false;
-		const GraphAmmoSource source{ actor->GetFormID(), weaponID, weaponInstance, GetPlayingClipPerspective(a_clipGen) };
+		const void* activeGraph = nullptr;
+		{
+			RE::BSTSmartPointer<RE::BSAnimationGraphManager> mgr;
+			if (actor->GetAnimationGraphManagerImpl(mgr) && mgr && mgr->activeGraph < mgr->graph.size()) {
+				activeGraph = mgr->graph[mgr->activeGraph].get();
+			}
+		}
+		const GraphAmmoSource source{ actor->GetFormID(), weaponID, weaponInstance, activeGraph,
+			GetPlayingClipPerspective(a_clipGen) };
 		std::scoped_lock lock{ s_lock };
 		if (ammoCount > 0.0f) {
 			s_live = source;
