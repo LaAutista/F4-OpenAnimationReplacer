@@ -6596,43 +6596,44 @@ namespace
 
 	// A built-in reserve reload (Parsing.cpp, AddReserveReloadMod) belongs to
 	// one reload file: the WPNReload beside it. It may replace a clip only
-	// when that clip's AUTHORITATIVELY resolved path, confirmed by its current
-	// binding, is that file. A leaf match,
-	// a display-only authored path, or a recycled clip address must never hand
-	// one weapon's reserve reload to another weapon, view or skeleton.
+	// when that clip resolves to that file NOW. None of the clip- or
+	// binding-keyed path caches decides this: pooled clip generators and
+	// reused animation addresses can leave any of them describing an earlier
+	// play. The path is resolved from the subgraph inside the Update call
+	// that makes the decision, and remembered for that one call only.
+	// Outside the Update hook (Activate-time pre-swap, special idles) the
+	// answer is "unresolved", so a built-in reserve reload starts from Update.
+	struct ReserveUpdateScope
+	{
+		static inline thread_local ReserveUpdateScope* current = nullptr;
+		ReserveUpdateScope(RE::hkbClipGenerator* a_clip, const RE::hkbContext* a_context) :
+			clip(a_clip), context(a_context), previous(current) { current = this; }
+		~ReserveUpdateScope() { current = previous; }
+		ReserveUpdateScope(const ReserveUpdateScope&) = delete;
+		ReserveUpdateScope& operator=(const ReserveUpdateScope&) = delete;
+
+		RE::hkbClipGenerator* clip;
+		const RE::hkbContext* context;
+		ReserveUpdateScope* previous;
+		std::optional<std::string> pathAfterActors;  // lowercase, from "actors\"; empty = not resolved
+	};
 	enum class ReserveMatch { kNotBuiltIn, kYes, kUnresolved, kNo };
 	static ReserveMatch ReserveReloadMatch(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
 	{
 		if (!a_info || !a_info->parentSubMod || !a_info->parentSubMod->builtInReserveReload)
 			return ReserveMatch::kNotBuiltIn;
 		if (!a_clip) return ReserveMatch::kNo;
-		{
-			std::shared_lock slock(s_clipRealPathStateMutex);
-			if (!s_clipRealPathAuthoritative.contains(a_clip)) return ReserveMatch::kUnresolved;
+		auto* scope = ReserveUpdateScope::current;
+		if (!scope || scope->clip != a_clip) return ReserveMatch::kUnresolved;
+		if (!scope->pathAfterActors) {
+			std::string path = ResolveClipPathFromSubgraph(a_clip, scope->context);
+			std::ranges::transform(path, path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			std::ranges::replace(path, '/', '\\');
+			const auto actorsPos = path.find("actors\\");
+			scope->pathAfterActors = actorsPos == std::string::npos ? std::string{} : path.substr(actorsPos);
 		}
-		std::string path;
-		{
-			std::shared_lock plock(s_clipRealPathMutex);
-			auto it = s_clipRealPathCache.find(a_clip);
-			if (it != s_clipRealPathCache.end()) path = it->second;
-		}
-		if (path.empty()) return ReserveMatch::kUnresolved;
-		// The clip-keyed path can outlive the animation it described (pooled
-		// clip generators). It counts only when the path learned for the
-		// binding this clip plays NOW says the same; that one is recorded at
-		// Update/poll time, when the slot is current (see s_bindingRealPath).
-		{
-			auto* bindingAnim = GetBindingOriginalForClip(a_clip);
-			if (!bindingAnim) return ReserveMatch::kUnresolved;
-			std::shared_lock lock(s_bindingSuffixMutex);
-			auto it = s_bindingRealPath.find(bindingAnim);
-			if (it == s_bindingRealPath.end() || it->second != path) return ReserveMatch::kUnresolved;
-		}
-		std::ranges::transform(path, path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		std::ranges::replace(path, '/', '\\');
-		const auto actorsPos = path.find("actors\\");
-		if (actorsPos == std::string::npos) return ReserveMatch::kNo;
-		return path.compare(actorsPos, std::string::npos, a_info->originalPath) == 0 ? ReserveMatch::kYes : ReserveMatch::kNo;
+		if (scope->pathAfterActors->empty()) return ReserveMatch::kUnresolved;
+		return *scope->pathAfterActors == a_info->originalPath ? ReserveMatch::kYes : ReserveMatch::kNo;
 	}
 	// May this candidate be chosen for this clip now?
 	static bool ReserveReloadAllowed(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
@@ -8659,6 +8660,7 @@ namespace
 
 	void hkbClipGenerator_Update(RE::hkbClipGenerator* a_this, const RE::hkbContext* a_context, float a_timestep)
 	{
+		ReserveUpdateScope reserveScope(a_this, a_context);
 		// Call original Update first — variable bindings must process before any animation swap.
 		if (!SafeCallOriginalUpdate(a_this, a_context, a_timestep)) {
 			static int s_sehLog = 0;

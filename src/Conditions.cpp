@@ -903,6 +903,16 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 	// the note on s_graphAmmoLive below).
 	float ammoCount = -1.0f;
 	const char* ammoSource = "none";
+	// The actor's active behavior graph, read before and after the value: when
+	// the two differ (or cannot be read) nobody can say which graph answered.
+	auto activeGraphOf = [](RE::Actor* a_actor) -> const void* {
+		RE::BSTSmartPointer<RE::BSAnimationGraphManager> mgr;
+		if (!a_actor->GetAnimationGraphManagerImpl(mgr) || !mgr) return nullptr;
+		RE::BSAutoLock lock{ mgr->updateLock };
+		const auto index = mgr->activeGraph;
+		return index < mgr->graph.size() ? mgr->graph[index].get() : nullptr;
+	};
+	const void* answeringGraph = activeGraphOf(actor);
 	{
 		int32_t graphAmmo = 0;
 		static const RE::BSFixedString kLoadedAmmoVar("LoadedAmmoCount");
@@ -911,6 +921,7 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 			ammoSource = "graph";
 		}
 	}
+	if (activeGraphOf(actor) != answeringGraph) answeringGraph = nullptr;
 
 	float weaponDataAmmo = -1.0f;
 	RE::TESFormID weaponID = 0;
@@ -954,20 +965,13 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 		static std::mutex s_lock;
 		static GraphAmmoSource s_live{};  // last source whose graph value was above zero
 		static bool s_haveLive = false;
-		const void* activeGraph = nullptr;
-		{
-			RE::BSTSmartPointer<RE::BSAnimationGraphManager> mgr;
-			if (actor->GetAnimationGraphManagerImpl(mgr) && mgr && mgr->activeGraph < mgr->graph.size()) {
-				activeGraph = mgr->graph[mgr->activeGraph].get();
-			}
-		}
-		const GraphAmmoSource source{ actor->GetFormID(), weaponID, weaponInstance, activeGraph,
+		const GraphAmmoSource source{ actor->GetFormID(), weaponID, weaponInstance, answeringGraph,
 			GetPlayingClipPerspective(a_clipGen) };
 		std::scoped_lock lock{ s_lock };
 		if (ammoCount > 0.0f) {
+			s_haveLive = answeringGraph != nullptr;
 			s_live = source;
-			s_haveLive = true;
-		} else if (weaponDataAmmo > 0.0f && !(s_haveLive && s_live == source)) {
+		} else if (weaponDataAmmo > 0.0f && !(answeringGraph && s_haveLive && s_live == source)) {
 			ammoCount = weaponDataAmmo;
 			ammoSource = "weaponData (graph not maintained)";
 		}

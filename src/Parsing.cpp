@@ -193,9 +193,9 @@ namespace Parsing
 
 	// Tactical Reload layout, read where the weapon mod put it: a WPNReloadReserve.hkx (some packs:
 	// WPNReloadTactical.hkx) beside a WPNReload.hkx becomes a replacement of that reload while the player's
-	// magazine is not empty. One built-in sub-mod per skeleton root, because the animation cache is keyed by
-	// (suffix, sub-mod) and both views share a suffix. Candidate selection ties each file to the reload
-	// beside it (Hooks.cpp, ReserveReloadMatch); the conditions here only say when. Converted OAR packs keep winning through their higher priority.
+	// magazine is not empty. One built-in sub-mod per file: the hooks and the animation cache identify a
+	// replacement by its sub-mod in several places, and both views share a suffix. Candidate selection ties
+	// each file to the reload beside it (Hooks.cpp, ReserveReloadMatch); the conditions here only say when. Converted OAR packs keep winning through their higher priority.
 	// Limit: only the same-folder pair is handled; a weapon whose reserve reload lives in another of its
 	// subgraph folders is not found.
 	static void AddReserveReloadMod(const std::filesystem::path& a_meshesPath, const OAR::BA2::Index& a_archiveIndex,
@@ -264,32 +264,39 @@ namespace Parsing
 		auto mod = std::make_unique<ReplacerMod>("Reserve reloads (automatic)", modPath);
 		auto* oar = OpenAnimationReplacer::GetSingleton();
 
-		std::map<std::string, SubMod*> subModByRoot;
-		for (auto& [original, source] : found) {
-			// "actors\<root>\animations\..." -> <root>, e.g. "character\_1stperson"
-			const auto rootEnd = original.find("\\animations\\");
-			std::string root = original.substr(7, rootEnd - 7);
+		// What the in-game editor saved from any of the built-in sub-mods applies to all of them.
+		nlohmann::json savedConfig, savedUser;
+		try {
+			if (std::filesystem::exists(modPath / "config.json")) savedConfig = LoadJsonFile(modPath / "config.json");
+			if (std::filesystem::exists(modPath / "user.json")) savedUser = LoadJsonFile(modPath / "user.json");
+		} catch (const std::exception& e) {
+			logger::error("[OAR] Reserve reloads: saved settings ignored: {}", e.what());
+			savedConfig = savedUser = nlohmann::json{};
+		}
 
-			auto& subMod = subModByRoot[root];
-			if (!subMod) {
-				std::string folderName = root;
-				std::ranges::replace(folderName, '\\', ' ');
-				auto owned = std::make_unique<SubMod>(root, kPriority, modPath / folderName);
-				ParseSubModConfigFromJson(owned.get(), kConfig);
-				// What the in-game editor saved for this sub-mod, as for any other.
-				if (const auto config = owned->GetPath() / "config.json"; std::filesystem::exists(config)) {
-					owned->hasConfig = true;
-					ParseSubModConfig(owned.get(), config);
-				}
-				if (const auto user = owned->GetPath() / "user.json"; std::filesystem::exists(user)) {
-					owned->hasUserConfig = true;
-					ParseUserConfig(owned.get(), user);
-				}
-				owned->builtInReserveReload = true;
-				subMod = owned.get();
-				mod->AddSubMod(std::move(owned));
-				++a_subModCount;
+		for (auto& [original, source] : found) {
+			// "actors\character\_1stperson\animations\scar\wpnreload.hkx" -> "character\_1stperson: scar"
+			const auto rootEnd = original.find("\\animations\\");
+			const auto folderStart = rootEnd + 12;
+			const std::string name = original.substr(7, rootEnd - 7) + ": " +
+				original.substr(folderStart, original.rfind('\\') - folderStart);
+
+			auto owned = std::make_unique<SubMod>(name, kPriority, modPath);
+			ParseSubModConfigFromJson(owned.get(), kConfig);
+			if (savedConfig.is_object()) {
+				owned->hasConfig = true;
+				ParseSubModConfigFromJson(owned.get(), savedConfig);
+				owned->SetName(name);
 			}
+			if (savedUser.is_object()) {
+				owned->hasUserConfig = true;
+				ParseUserConfigFromJson(owned.get(), savedUser);
+			}
+			owned->builtInReserveReload = true;
+			auto* subMod = owned.get();
+			mod->AddSubMod(std::move(owned));
+			++a_subModCount;
+
 			const std::string replacementPath = source.dataRel.substr(source.dataRel.find("animations\\"));
 			auto replacement = std::make_unique<ReplacementAnimation>(original, replacementPath, -1, subMod);
 
@@ -309,8 +316,8 @@ namespace Parsing
 			++a_animCount;
 		}
 
-		logger::info("[OAR] Reserve reloads: {} found beside a WPNReload ({} skeleton root(s)); they play while the magazine is not empty",
-			found.size(), subModByRoot.size());
+		logger::info("[OAR] Reserve reloads: {} found beside a WPNReload; they play while the magazine is not empty",
+			found.size());
 		mod->SortSubMods();
 		++a_modCount;
 		oar->AddReplacerMod(std::move(mod));
