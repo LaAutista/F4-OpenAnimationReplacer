@@ -908,9 +908,12 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 	auto activeGraphOf = [](RE::Actor* a_actor) -> const void* {
 		RE::BSTSmartPointer<RE::BSAnimationGraphManager> mgr;
 		if (!a_actor->GetAnimationGraphManagerImpl(mgr) || !mgr) return nullptr;
-		RE::BSAutoLock lock{ mgr->updateLock };
+		// try_lock: never wait for the manager here, OAR's own locks may be held.
+		if (!mgr->updateLock.try_lock()) return nullptr;
 		const auto index = mgr->activeGraph;
-		return index < mgr->graph.size() ? mgr->graph[index].get() : nullptr;
+		const void* graph = index < mgr->graph.size() ? mgr->graph[index].get() : nullptr;
+		mgr->updateLock.unlock();
+		return graph;
 	};
 	const void* answeringGraph = activeGraphOf(actor);
 	{
@@ -968,10 +971,14 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 		const GraphAmmoSource source{ actor->GetFormID(), weaponID, weaponInstance, answeringGraph,
 			GetPlayingClipPerspective(a_clipGen) };
 		std::scoped_lock lock{ s_lock };
-		if (ammoCount > 0.0f) {
-			s_haveLive = answeringGraph != nullptr;
+		if (!answeringGraph) {
+			// Nobody can say which graph answered: the weapon's own count decides.
+			ammoCount = weaponDataAmmo;
+			ammoSource = "weaponData (graph unidentified)";
+		} else if (ammoCount > 0.0f) {
+			s_haveLive = true;
 			s_live = source;
-		} else if (weaponDataAmmo > 0.0f && !(answeringGraph && s_haveLive && s_live == source)) {
+		} else if (weaponDataAmmo > 0.0f && !(s_haveLive && s_live == source)) {
 			ammoCount = weaponDataAmmo;
 			ammoSource = "weaponData (graph not maintained)";
 		}

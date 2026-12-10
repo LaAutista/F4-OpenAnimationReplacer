@@ -6618,22 +6618,43 @@ namespace
 		std::optional<std::string> pathAfterActors;  // lowercase, from "actors\"; empty = not resolved
 	};
 	enum class ReserveMatch { kNotBuiltIn, kYes, kUnresolved, kNo };
+	static std::shared_mutex s_reservePlayMutex;
+	static std::unordered_map<RE::hkbClipGenerator*, std::string> s_reservePlayPath;
 	static ReserveMatch ReserveReloadMatch(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
 	{
 		if (!a_info || !a_info->parentSubMod || !a_info->parentSubMod->builtInReserveReload)
 			return ReserveMatch::kNotBuiltIn;
 		if (!a_clip) return ReserveMatch::kNo;
+		// One answer per play: resolved at the entry of the play, kept until
+		// the clip is activated or deactivated again (ForgetReservePlay).
+		{
+			std::shared_lock lock(s_reservePlayMutex);
+			if (auto it = s_reservePlayPath.find(a_clip); it != s_reservePlayPath.end())
+				return it->second == a_info->originalPath ? ReserveMatch::kYes : ReserveMatch::kNo;
+		}
 		auto* scope = ReserveUpdateScope::current;
 		if (!scope || scope->clip != a_clip) return ReserveMatch::kUnresolved;
 		if (!scope->pathAfterActors) {
-			std::string path = ResolveClipPathFromSubgraph(a_clip, scope->context);
+			std::string path;
+			// Entry window only (same as the start cutoff in the Update hook):
+			// later a play without an answer stays without one.
+			if (a_clip->GetLocalTime() < 0.15f) path = ResolveClipPathFromSubgraph(a_clip, scope->context);
 			std::ranges::transform(path, path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 			std::ranges::replace(path, '/', '\\');
 			const auto actorsPos = path.find("actors\\");
 			scope->pathAfterActors = actorsPos == std::string::npos ? std::string{} : path.substr(actorsPos);
+			if (!scope->pathAfterActors->empty()) {
+				std::unique_lock lock(s_reservePlayMutex);
+				s_reservePlayPath[a_clip] = *scope->pathAfterActors;
+			}
 		}
 		if (scope->pathAfterActors->empty()) return ReserveMatch::kUnresolved;
 		return *scope->pathAfterActors == a_info->originalPath ? ReserveMatch::kYes : ReserveMatch::kNo;
+	}
+	static void ForgetReservePlay(RE::hkbClipGenerator* a_clip)
+	{
+		std::unique_lock lock(s_reservePlayMutex);
+		s_reservePlayPath.erase(a_clip);
 	}
 	// May this candidate be chosen for this clip now?
 	static bool ReserveReloadAllowed(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
@@ -7807,6 +7828,7 @@ namespace
 	void hkbClipGenerator_Activate(RE::hkbClipGenerator* a_this, const RE::hkbContext* a_context)
 	{
 		OAR_PERF_SCOPE(kActivate);
+		ForgetReservePlay(a_this);
 		// A generator can be reused for a different graph/actor: forget the memoised owner.
 		{
 			std::unique_lock olock(s_clipOwnerMutex);
@@ -9778,6 +9800,10 @@ namespace
 					break;
 				}
 			}
+			if (lockedSubMod && lockedSubMod->builtInReserveReload && (!winningInfo || !ReserveReloadAllowed(a_this, winningInfo))) {
+				shouldReplace = false;
+				winningInfo = nullptr;
+			}
 		} else if (playOnceLocked) {
 			shouldReplace = playOnceLockedResult;
 			if (shouldReplace) {
@@ -9794,8 +9820,11 @@ namespace
 				}
 				// Recorded winner gone (disabled mid-play): fall back to the
 				// old first-play-once-candidate pick rather than yanking the
-				// replacement mid-animation.
-				if (!winningInfo) {
+				// replacement mid-animation. A built-in reserve reload that is
+				// not this play's file has no stand-in: the reload plays as authored.
+				if (!winningInfo && playOnceLockedWinner && playOnceLockedWinner->builtInReserveReload) {
+					shouldReplace = false;
+				} else if (!winningInfo) {
 					for (auto* info : candidates) {
 						if (info && info->parentSubMod && info->parentSubMod->GetPlayOnceFullBody() &&
 							!info->parentSubMod->IsDisabled() && ReserveReloadAllowed(a_this, info)) {
@@ -11091,6 +11120,7 @@ namespace
 	void hkbClipGenerator_Deactivate(RE::hkbClipGenerator* a_this, const RE::hkbContext* a_context)
 	{
 		if (a_this) {
+			ForgetReservePlay(a_this);
 			s_playerGraphPollGeneration.fetch_add(1, std::memory_order_release);
 			ReleaseIdleStopSuppressionClip(a_this);
 			// Flush a still-pending kActivate log entry BEFORE dropping the
