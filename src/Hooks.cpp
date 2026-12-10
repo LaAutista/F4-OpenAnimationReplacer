@@ -7857,7 +7857,7 @@ namespace
 				}
 				if (rebuilding || (s_tfNowSec.load(std::memory_order_relaxed) -
 						s_lastRebuildSeenSec.load(std::memory_order_relaxed)) < 0.75f) {
-					return;
+					return bail("graph rebuilding or just rebuilt: scan deferred");
 				}
 			}
 			// The set was read before the stability check: read it again now, so
@@ -7871,6 +7871,21 @@ namespace
 			if (!liveBindings || liveCount <= 0 || liveCount > 4096) return bail("bindings array invalid (rescan)");
 			auto* cache = AnimationCache::GetSingleton();
 			std::unique_lock bsLock(s_bindingSlotBackupMutex);
+			{
+				int marked = 0;
+				for (auto& [slot, bs] : s_bindingSlotBackup) marked += bs.playEnded ? 1 : 0;
+				if (marked > 0) {
+					OAR_VLOG("[OAR-Scrub] unindexed scan: {} bindings, {} backups, {} marked (clipGen={:X}, playerGraph={})",
+						liveCount, s_bindingSlotBackup.size(), marked, reinterpret_cast<uintptr_t>(a_this), a_playerGraphIndex);
+					for (auto& [slot, bs] : s_bindingSlotBackup) {
+						if (bs.playEnded) OAR_VLOG("[OAR-Scrub]   marked slot={:X}", reinterpret_cast<uintptr_t>(slot));
+					}
+					for (int32_t i = 0; i < liveCount && i < 64; ++i) {
+						if (IsBadReadPtr(liveBindings + i, sizeof(uintptr_t)) || !liveBindings[i]) continue;
+						OAR_VLOG("[OAR-Scrub]   binding {} slot={:X}", i, reinterpret_cast<uintptr_t>(liveBindings[i]) + 0x18);
+					}
+				}
+			}
 			for (int32_t i = 0; i < liveCount; ++i) {
 				if (IsBadReadPtr(liveBindings + i, sizeof(uintptr_t))) break;
 				auto* binding = reinterpret_cast<uint8_t*>(liveBindings[i]);
@@ -10530,6 +10545,8 @@ namespace
 							bs.original = originalAnim;
 							bs.clip = a_this;
 							bs.playEnded = false;
+							OAR_VLOG("[OAR-Scrub] install: slot={:X} clipGen={:X} bindIdx={}", reinterpret_cast<uintptr_t>(animSlot),
+								reinterpret_cast<uintptr_t>(a_this), a_this->animationBindingIndex);
 						}
 
 						// When playOnceFullBody is active, keep original triggers intact so the
