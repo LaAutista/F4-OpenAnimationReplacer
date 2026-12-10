@@ -2374,8 +2374,7 @@ namespace
 		RE::hkaAnimation* clone{ nullptr };
 		RE::hkaAnimation* original{ nullptr };
 		RE::hkbClipGenerator* clip{ nullptr };  // the generator the clone was installed for
-		bool playEnded{ false };                // that play reached the clone's end and lost its control (see the scrub)
-		float cloneDuration{ 0.0f };            // read at install, while the clone is certainly alive
+		bool playEnded{ false };                // that play lost its binding with the clone still installed (see the scrub)
 	};
 	static std::shared_mutex s_bindingSlotBackupMutex;
 	static std::unordered_map<RE::hkaAnimation**, BindingSlotBackup> s_bindingSlotBackup;
@@ -7834,6 +7833,11 @@ namespace
 			// reloads: always -1 here), so its binding cannot be picked out.
 			// Restore instead every binding of this live set whose clone was
 			// left by a play marked as ended (Update, slot-not-ready branch).
+			// Player graphs only, and never while the graph is being rebuilt:
+			// the async loader rewires this array on the IO thread then (same
+			// guard as the weapon-change teardown in Activate). Marked entries
+			// simply wait for a later, stable activation.
+			if (a_playerGraphIndex < 0 || PlayerAnimGraphIsRebuilding()) return;
 			auto* cache = AnimationCache::GetSingleton();
 			std::unique_lock bsLock(s_bindingSlotBackupMutex);
 			for (int32_t i = 0; i < bindingCount; ++i) {
@@ -7843,16 +7847,20 @@ namespace
 				auto** slotAddr = reinterpret_cast<RE::hkaAnimation**>(binding + 0x18);
 				auto it = s_bindingSlotBackup.find(slotAddr);
 				if (it == s_bindingSlotBackup.end() || !it->second.playEnded) continue;
-				if (*slotAddr == it->second.clone && cache->IsOurReplacement(*slotAddr)) {
-					auto* orig = cache->GetOriginalFromReplacement(*slotAddr);
-					if (orig && !IsBadReadPtr(orig, sizeof(uintptr_t)) &&
-						IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
-						*slotAddr = orig;
-						logger::info("[OAR] Activation: restored the original left by an ended play (binding {}, clipGen={:X})",
-							i, reinterpret_cast<uintptr_t>(a_this));
-					}
+				if (*slotAddr != it->second.clone) {
+					s_bindingSlotBackup.erase(it);  // the slot moved on: nothing left to undo
+					continue;
 				}
+				if (!cache->IsOurReplacement(*slotAddr)) continue;
+				auto* orig = cache->GetOriginalFromReplacement(*slotAddr);
+				if (!orig || IsBadReadPtr(orig, sizeof(uintptr_t)) ||
+					!IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
+					continue;  // keep the backup: the pre-load pass may still undo it
+				}
+				*slotAddr = orig;
 				s_bindingSlotBackup.erase(it);
+				logger::info("[OAR] Activation: restored the original left by an ended play (binding {}, clipGen={:X})",
+					i, reinterpret_cast<uintptr_t>(a_this));
 			}
 			return;
 		}
@@ -9650,19 +9658,28 @@ namespace
 			// clone is in the slot, so no evaluation, no fired annotations, no
 			// ReloadComplete; Roni Glock 3rd person, 2026-12-10). Nothing is
 			// written from here - the remembered slot address may be dead. The
-			// play is only marked as ended; the next activation's binding-set
-			// scrub, which reaches the binding through the live graph, restores it.
+			// play that installed through this generator is only marked as having
+			// lost its binding (at its end or by interruption); the next
+			// activation's binding-set scrub, which reaches the binding through
+			// the live graph, restores it. A play that gets its slot back is
+			// un-marked below.
 			{
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
 				for (auto& [slot, bs] : s_bindingSlotBackup) {
-					if (bs.clip == a_this && bs.cloneDuration > 0.05f &&
-						a_this->GetLocalTime() >= bs.cloneDuration - 0.05f) {
-						bs.playEnded = true;
-					}
+					if (bs.clip == a_this) bs.playEnded = true;
 				}
 			}
 			reserveScope.exit = "animation slot not ready";
 			return;
+		}
+		// The slot is live: if it holds a clone we installed, this generator is
+		// the one playing it now, and that play has not lost its binding.
+		{
+			std::unique_lock bsLock(s_bindingSlotBackupMutex);
+			if (auto it = s_bindingSlotBackup.find(animSlot); it != s_bindingSlotBackup.end() && *animSlot == it->second.clone) {
+				it->second.clip = a_this;
+				it->second.playEnded = false;
+			}
 		}
 
 		// Read original animation from map — uses GetValidOriginal which validates
@@ -10482,7 +10499,6 @@ namespace
 							bs.original = originalAnim;
 							bs.clip = a_this;
 							bs.playEnded = false;
-							bs.cloneDuration = *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(replacement) + 0x14);
 						}
 
 						// When playOnceFullBody is active, keep original triggers intact so the
