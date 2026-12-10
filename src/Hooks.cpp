@@ -2374,6 +2374,8 @@ namespace
 		RE::hkaAnimation* clone{ nullptr };
 		RE::hkaAnimation* original{ nullptr };
 		RE::hkbClipGenerator* clip{ nullptr };  // the generator the clone was installed for
+		bool playEnded{ false };                // that play reached the clone's end and lost its control (see the scrub)
+		float cloneDuration{ 0.0f };            // read at install, while the clone is certainly alive
 	};
 	static std::shared_mutex s_bindingSlotBackupMutex;
 	static std::unordered_map<RE::hkaAnimation**, BindingSlotBackup> s_bindingSlotBackup;
@@ -2523,7 +2525,8 @@ namespace
 	static std::unordered_map<RE::hkbClipGenerator*, std::string> s_clipSuffixCache;
 
 	// Verbose only: one line per lifecycle event of a reload clip (diagnosis of lost/stuck replacements).
-	static void ReloadTrace(RE::hkbClipGenerator* a_clip, const char* a_what, const std::string& a_detail = {})
+	static void ReloadTrace(RE::hkbClipGenerator* a_clip, const char* a_what, const std::string& a_detail = {},
+		bool a_readSlot = false)  // only from Update, where the slot is read anyway
 	{
 		if (!a_clip || !Settings::GetSingleton()->bVerboseLogging) return;
 		std::string suffix;
@@ -2532,11 +2535,14 @@ namespace
 			if (auto it = s_clipSuffixCache.find(a_clip); it != s_clipSuffixCache.end()) suffix = it->second;
 		}
 		if (!suffix.ends_with("wpnreload") && !a_detail.ends_with("wpnreload")) return;
-		auto** slot = a_clip->GetAnimationSlot();
-		const char* slotState = !slot || !*slot ? "null" :
-			AnimationCache::GetSingleton()->IsOurReplacement(*slot) ? "OUR CLONE" : "game";
-		logger::info("[OAR-ReloadTrace] {} clipGen={:X} key='{}' {} slot={} t={:.3f}", a_what,
-			reinterpret_cast<uintptr_t>(a_clip), suffix, a_detail, slotState, a_clip->GetLocalTime());
+		const char* slotState = "-";
+		if (a_readSlot) {
+			auto** slot = a_clip->GetAnimationSlot();
+			slotState = !slot || !*slot ? "null" :
+				AnimationCache::GetSingleton()->IsOurReplacement(*slot) ? "OUR CLONE" : "game";
+		}
+		logger::info("[OAR-ReloadTrace] {} clipGen={:X} key='{}' {} slot={}", a_what,
+			reinterpret_cast<uintptr_t>(a_clip), suffix, a_detail, slotState);
 	}
 
 
@@ -7824,6 +7830,30 @@ namespace
 				OAR_VLOG("[OAR-Scrub] bail: bindIdx {} out of range [0,{}) (clipGen={:X})",
 					bindIdx, bindingCount, reinterpret_cast<uintptr_t>(a_this));
 			}
+			// A fresh generator can arrive without a binding index (3rd-person
+			// reloads: always -1 here), so its binding cannot be picked out.
+			// Restore instead every binding of this live set whose clone was
+			// left by a play marked as ended (Update, slot-not-ready branch).
+			auto* cache = AnimationCache::GetSingleton();
+			std::unique_lock bsLock(s_bindingSlotBackupMutex);
+			for (int32_t i = 0; i < bindingCount; ++i) {
+				if (IsBadReadPtr(bindings + i, sizeof(uintptr_t))) break;
+				auto* binding = reinterpret_cast<uint8_t*>(bindings[i]);
+				if (!binding || IsBadReadPtr(binding, 0x20)) continue;
+				auto** slotAddr = reinterpret_cast<RE::hkaAnimation**>(binding + 0x18);
+				auto it = s_bindingSlotBackup.find(slotAddr);
+				if (it == s_bindingSlotBackup.end() || !it->second.playEnded) continue;
+				if (*slotAddr == it->second.clone && cache->IsOurReplacement(*slotAddr)) {
+					auto* orig = cache->GetOriginalFromReplacement(*slotAddr);
+					if (orig && !IsBadReadPtr(orig, sizeof(uintptr_t)) &&
+						IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
+						*slotAddr = orig;
+						logger::info("[OAR] Activation: restored the original left by an ended play (binding {}, clipGen={:X})",
+							i, reinterpret_cast<uintptr_t>(a_this));
+					}
+				}
+				s_bindingSlotBackup.erase(it);
+			}
 			return;
 		}
 		if (IsBadReadPtr(bindings + bindIdx, sizeof(uintptr_t))) return bail("binding entry unreadable");
@@ -8879,7 +8909,7 @@ namespace
 				s_clipSuffixCache[a_this] = suffix;
 				s_clipMatchMemo.erase(a_this);  // suffix (re)set: re-decide
 			}
-			ReloadTrace(a_this, "Update backfilled key", suffix);
+			ReloadTrace(a_this, "Update backfilled key", suffix, true);
 		}
 
 		if (!memoNoMatch && suffix.empty()) return;
@@ -9618,25 +9648,17 @@ namespace
 			// the clone stays in the shared binding. Every later play of that
 			// binding then runs the leftover clone unmanaged (no re-key while our
 			// clone is in the slot, so no evaluation, no fired annotations, no
-			// ReloadComplete; Roni Glock 3rd person, 2026-12-10). Put the
-			// original back through the slot address recorded at install, once
-			// the clone has played to its end. Same guards as the save-load restore.
+			// ReloadComplete; Roni Glock 3rd person, 2026-12-10). Nothing is
+			// written from here - the remembered slot address may be dead. The
+			// play is only marked as ended; the next activation's binding-set
+			// scrub, which reaches the binding through the live graph, restores it.
 			{
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
-				for (auto it = s_bindingSlotBackup.begin(); it != s_bindingSlotBackup.end(); ++it) {
-					auto& [slot, bs] = *it;
-					if (bs.clip != a_this) continue;
-					if (!IsBadReadPtr(slot, sizeof(void*)) && *slot == bs.clone && bs.clone &&
-						!IsBadReadPtr(bs.clone, 0x18) &&
-						a_this->GetLocalTime() >= *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(bs.clone) + 0x14) - 0.05f &&
-						bs.original && !IsBadReadPtr(bs.original, sizeof(uintptr_t)) &&
-						IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(bs.original))) {
-						*slot = bs.original;
-						logger::info("[OAR] Play ended without a reachable slot: restored original into shared binding (clipGen={:X})",
-							reinterpret_cast<uintptr_t>(a_this));
-						s_bindingSlotBackup.erase(it);
+				for (auto& [slot, bs] : s_bindingSlotBackup) {
+					if (bs.clip == a_this && bs.cloneDuration > 0.05f &&
+						a_this->GetLocalTime() >= bs.cloneDuration - 0.05f) {
+						bs.playEnded = true;
 					}
-					break;
 				}
 			}
 			reserveScope.exit = "animation slot not ready";
@@ -10459,6 +10481,8 @@ namespace
 							bs.clone = replacement;
 							bs.original = originalAnim;
 							bs.clip = a_this;
+							bs.playEnded = false;
+							bs.cloneDuration = *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(replacement) + 0x14);
 						}
 
 						// When playOnceFullBody is active, keep original triggers intact so the
@@ -11291,6 +11315,10 @@ namespace
 						if (deactOrig && !IsBadReadPtr(deactOrig, sizeof(uintptr_t)) &&
 							IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(deactOrig))) {
 							*deactSlot = deactOrig;
+							{
+								std::unique_lock bsLock(s_bindingSlotBackupMutex);
+								s_bindingSlotBackup.erase(deactSlot);
+							}
 							static std::atomic<int> s_deactRestoreLog{ 0 };
 							if (s_deactRestoreLog.fetch_add(1, std::memory_order_relaxed) < 30) {
 								logger::info("[OAR] Deactivate: restored original into shared binding (clipGen={:X})",
