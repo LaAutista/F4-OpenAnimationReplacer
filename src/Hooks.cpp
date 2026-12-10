@@ -2521,6 +2521,24 @@ namespace
 	static std::shared_mutex s_clipSuffixMutex;
 	static std::unordered_map<RE::hkbClipGenerator*, std::string> s_clipSuffixCache;
 
+	// Verbose only: one line per lifecycle event of a reload clip (diagnosis of lost/stuck replacements).
+	static void ReloadTrace(RE::hkbClipGenerator* a_clip, const char* a_what, const std::string& a_detail = {})
+	{
+		if (!a_clip || !Settings::GetSingleton()->bVerboseLogging) return;
+		std::string suffix;
+		{
+			std::shared_lock lock(s_clipSuffixMutex);
+			if (auto it = s_clipSuffixCache.find(a_clip); it != s_clipSuffixCache.end()) suffix = it->second;
+		}
+		if (!suffix.ends_with("wpnreload") && !a_detail.ends_with("wpnreload")) return;
+		auto** slot = a_clip->GetAnimationSlot();
+		const char* slotState = !slot || !*slot ? "null" :
+			AnimationCache::GetSingleton()->IsOurReplacement(*slot) ? "OUR CLONE" : "game";
+		logger::info("[OAR-ReloadTrace] {} clipGen={:X} key='{}' {} slot={} t={:.3f}", a_what,
+			reinterpret_cast<uintptr_t>(a_clip), suffix, a_detail, slotState, a_clip->GetLocalTime());
+	}
+
+
 	// Per-clip "does the cached suffix have ANY registered replacement" memo
 	// (perf plan phase 1). Guarded by s_clipSuffixMutex and bound to the suffix
 	// string: every site that writes s_clipSuffixCache for a clip erases its
@@ -5934,6 +5952,7 @@ namespace
 
 		if (auto** slot = a_clip->GetAnimationSlot(); slot && *slot &&
 			AnimationCache::GetSingleton()->IsOurReplacement(*slot)) {
+			ReloadTrace(a_clip, "re-key deferred", matchKey);
 			return;
 		}
 
@@ -7836,6 +7855,7 @@ namespace
 	{
 		OAR_PERF_SCOPE(kActivate);
 		ForgetReservePlay(a_this);
+		ReloadTrace(a_this, "Activate (key before)");
 		// A generator can be reused for a different graph/actor: forget the memoised owner.
 		{
 			std::unique_lock olock(s_clipOwnerMutex);
@@ -8298,6 +8318,7 @@ namespace
 					s_clipMatchMemo.erase(a_this);  // suffix changed: re-decide
 				}
 			}
+			ReloadTrace(a_this, suffixChanged ? "Activate set key" : "Activate kept key");
 			// If the suffix changed for this clipGen pointer (engine reused the slot for a
 			// different logical clip), the cached "original" is now stale — clear it so the
 			// new original gets captured below. The cached real path may be stale too —
@@ -8857,6 +8878,7 @@ namespace
 				s_clipSuffixCache[a_this] = suffix;
 				s_clipMatchMemo.erase(a_this);  // suffix (re)set: re-decide
 			}
+			ReloadTrace(a_this, "Update backfilled key", suffix);
 		}
 
 		if (!memoNoMatch && suffix.empty()) return;
@@ -9710,6 +9732,7 @@ namespace
 			reserveScope.exit = "clip owner unresolved";
 			return;
 		}
+		reserveScope.exit = "evaluated";
 		// Event-log attribution data (only while a log window is open).
 		if (AnimationLog::GetSingleton()->IsEnabled()) {
 			RecordRecentClip(refr, a_this, suffix, a_this->GetLocalTime());
@@ -11161,6 +11184,7 @@ namespace
 	{
 		if (a_this) {
 			ForgetReservePlay(a_this);
+			ReloadTrace(a_this, "Deactivate");
 			s_playerGraphPollGeneration.fetch_add(1, std::memory_order_release);
 			ReleaseIdleStopSuppressionClip(a_this);
 			// Flush a still-pending kActivate log entry BEFORE dropping the
