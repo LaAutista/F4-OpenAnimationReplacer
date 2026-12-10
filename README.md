@@ -1,3 +1,5 @@
+> **Fork note:** this branch (`reserve-reloads`) plays Tactical-Reload-style reserve reloads without conversion. See [RESERVE-RELOADS.md](RESERVE-RELOADS.md).
+
 # Open Animation Replacer (Fallout 4)
 
 [![Repository](https://img.shields.io/badge/GitHub-DCCStudios%2FF4--OpenAnimationReplacer-blue)](https://github.com/DCCStudios/F4-OpenAnimationReplacer)
