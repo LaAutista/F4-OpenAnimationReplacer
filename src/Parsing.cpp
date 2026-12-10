@@ -194,8 +194,8 @@ namespace Parsing
 	// Tactical Reload layout, read where the weapon mod put it: a WPNReloadReserve.hkx (some packs:
 	// WPNReloadTactical.hkx) beside a WPNReload.hkx becomes a replacement of that reload while the player's
 	// magazine is not empty. One built-in sub-mod per skeleton root, because the animation cache is keyed by
-	// (suffix, sub-mod) and both views share a suffix. The ReserveReloadFolder condition ties each file to
-	// its own folder. Converted OAR packs keep winning through their higher priority.
+	// (suffix, sub-mod) and both views share a suffix. Candidate selection ties each file to the reload
+	// beside it (Hooks.cpp, ReserveReloadMatch); the conditions here only say when. Converted OAR packs keep winning through their higher priority.
 	// Limit: only the same-folder pair is handled; a weapon whose reserve reload lives in another of its
 	// subgraph folders is not found.
 	static void AddReserveReloadMod(const std::filesystem::path& a_meshesPath, const OAR::BA2::Index& a_archiveIndex,
@@ -252,9 +252,8 @@ namespace Parsing
 			"interruptible": false, "replaceOnLoop": false, "replaceOnEcho": true,
 			"playOnceFullBody": true, "replaceAnnotations": true,
 			"conditions": [
-				{ "condition": "ReserveReloadFolder" },
 				{ "condition": "IsForm", "Form": { "pluginName": "Fallout4.esm", "formID": "0x14" } },
-				{ "condition": "CurrentMagazineAmmo", "negated": true, "comparison": 0,
+				{ "condition": "CurrentMagazineAmmo", "comparison": 2,
 				  "numericValue": { "type": "Static", "value": 0.0 } }
 			]
 		})");
@@ -277,13 +276,20 @@ namespace Parsing
 				std::ranges::replace(folderName, '\\', ' ');
 				auto owned = std::make_unique<SubMod>(root, kPriority, modPath / folderName);
 				ParseSubModConfigFromJson(owned.get(), kConfig);
+				// What the in-game editor saved for this sub-mod, as for any other.
+				if (const auto config = owned->GetPath() / "config.json"; std::filesystem::exists(config)) {
+					owned->hasConfig = true;
+					ParseSubModConfig(owned.get(), config);
+				}
+				if (const auto user = owned->GetPath() / "user.json"; std::filesystem::exists(user)) {
+					owned->hasUserConfig = true;
+					ParseUserConfig(owned.get(), user);
+				}
 				owned->builtInReserveReload = true;
 				subMod = owned.get();
 				mod->AddSubMod(std::move(owned));
 				++a_subModCount;
 			}
-			subMod->reserveOriginals.insert(original);
-
 			const std::string replacementPath = source.dataRel.substr(source.dataRel.find("animations\\"));
 			auto replacement = std::make_unique<ReplacementAnimation>(original, replacementPath, -1, subMod);
 
@@ -323,12 +329,10 @@ namespace Parsing
 
 		auto meshesPath = std::filesystem::current_path() / "Data" / "Meshes";
 
+		// No loose Meshes folder is not the end: packs and reserve reloads can
+		// sit entirely in BA2 archives. The loose scans below skip themselves.
 		if (!std::filesystem::exists(meshesPath)) {
-			logger::warn("[OAR] Meshes directory not found at '{}'", meshesPath.string());
-			oar->isLoading.store(false);
-			oar->loadingComplete.store(true);
-			oar->loadingPhase.store(OpenAnimationReplacer::LoadingPhase::kIdle);
-			return;
+			logger::info("[OAR] No loose Meshes directory at '{}'; archives only", meshesPath.string());
 		}
 
 		// OAR configuration remains loose, but replacement HKX may be supplied

@@ -111,20 +111,6 @@ protected:
 	void SerializeImpl(nlohmann::json&) const override {}
 };
 
-// Internal guard of the built-in reserve-reload sub-mods (Parsing.cpp). True only when the clip's resolved
-// on-disk path is one of the reloads the sub-mod replaces: same skeleton, same weapon folder. Without it a
-// leaf-name match could put one weapon's reserve reload on another weapon or on the other view's skeleton.
-class ReserveReloadFolderCondition : public ConditionBase
-{
-public:
-	std::string GetName() const override { return "ReserveReloadFolder"; }
-	std::string GetDescription() const override { return "True when the playing reload sits in the same folder as this reserve reload (built-in rule; keep it)."; }
-protected:
-	bool EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGenerator* a_clipGen, const SubMod* a_parentSubMod) const override;
-	void InitializeImpl(const nlohmann::json&) override {}
-	void SerializeImpl(nlohmann::json&) const override {}
-};
-
 class IsInCombatCondition : public ConditionBase
 {
 public:

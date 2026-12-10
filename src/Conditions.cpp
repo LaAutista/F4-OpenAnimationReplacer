@@ -208,11 +208,6 @@ bool IsFemaleCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGener
 	return isFemale;
 }
 
-bool ReserveReloadFolderCondition::EvaluateImpl(RE::TESObjectREFR*, RE::hkbClipGenerator* a_clipGen, const SubMod* a_parentSubMod) const
-{
-	return Hooks::ClipPlaysReserveOriginal(a_clipGen, a_parentSubMod);
-}
-
 bool IsWeaponDrawnCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
 {
 	if (!a_refr) return false;
@@ -890,7 +885,7 @@ void CurrentMagazineAmmoCondition::DrawEditWidgets(bool& a_dirty)
 	}
 }
 
-bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator*, const SubMod*) const
+bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::hkbClipGenerator* a_clipGen, const SubMod*) const
 {
 	if (!a_refr) return false;
 	auto* actor = a_refr->As<RE::Actor>();
@@ -919,6 +914,7 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 
 	float weaponDataAmmo = -1.0f;
 	RE::TESFormID weaponID = 0;
+	const void* weaponInstance = nullptr;
 	{
 		auto* mh = actor->currentProcess->middleHigh;
 		RE::BSAutoLock lock{ mh->equippedItemsLock };
@@ -928,6 +924,7 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 			if (!wd || !wd->ammo) continue;
 			weaponDataAmmo = static_cast<float>(wd->ammoCount);
 			if (eq.item.object) weaponID = eq.item.object->GetFormID();
+			weaponInstance = eq.item.instanceData.get();
 			break;
 		}
 	}
@@ -940,24 +937,33 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 	// A graph can expose LoadedAmmoCount and never write it: it then reads 0
 	// with a loaded magazine (EFTPack AS VAL on 1.11.240: graph=0,
 	// weaponData=19), and "magazine not empty" could never pass. A zero from
-	// the graph is believed only for a weapon whose graph value has been seen
-	// above zero. Until then the weapon's own count decides; in the last-round
-	// race the graph read exists for, that starts the replacement and the
-	// entry-grace re-evaluation in the Update hook ends it, as before that read.
+	// the graph is believed only where a value above zero was seen before from
+	// the same actor, weapon instance and view, i.e. the same graph. Until then
+	// the weapon's own count decides; in the last-round race the graph read
+	// exists for, that starts the replacement and the entry-grace
+	// re-evaluation in the Update hook ends it, as before that read existed.
 	if (weaponID != 0 && ammoSource[0] == 'g') {
-		static std::mutex s_graphAmmoLiveLock;
-		static std::unordered_set<RE::TESFormID> s_graphAmmoLive;  // weapons whose graph maintains the variable
-		std::scoped_lock lock{ s_graphAmmoLiveLock };
+		struct GraphAmmoSource
+		{
+			RE::TESFormID actor, weapon;
+			const void* instance;
+			OARClipPerspective view;
+			bool operator==(const GraphAmmoSource&) const = default;
+		};
+		static std::mutex s_lock;
+		static GraphAmmoSource s_live{};  // last source whose graph value was above zero
+		static bool s_haveLive = false;
+		const GraphAmmoSource source{ actor->GetFormID(), weaponID, weaponInstance, GetPlayingClipPerspective(a_clipGen) };
+		std::scoped_lock lock{ s_lock };
 		if (ammoCount > 0.0f) {
-			s_graphAmmoLive.insert(weaponID);
-		} else if (weaponDataAmmo > 0.0f && !s_graphAmmoLive.contains(weaponID)) {
+			s_live = source;
+			s_haveLive = true;
+		} else if (weaponDataAmmo > 0.0f && !(s_haveLive && s_live == source)) {
 			ammoCount = weaponDataAmmo;
 			ammoSource = "weaponData (graph not maintained)";
 		}
 	}
 
-	// Field-verification diagnostic: a weapon whose graph exposes the variable
-	// but never maintains it shows up here as a persistent divergence.
 	OAR_VLOG("[OAR-Cond] CurrentMagazineAmmo weapon={:08X} value={:.0f} weaponData={:.0f} source={}",
 		weaponID, ammoCount, weaponDataAmmo, ammoSource);
 	if (weaponDataAmmo >= 0.0f && ammoCount != weaponDataAmmo) {
@@ -3795,7 +3801,6 @@ void RegisterAllConditions()
 	factory->Register("IsRace", [] { return std::make_unique<IsRaceCondition>(); });
 	factory->Register("IsFemale", [] { return std::make_unique<IsFemaleCondition>(); });
 	factory->Register("IsWeaponDrawn", [] { return std::make_unique<IsWeaponDrawnCondition>(); });
-	factory->Register("ReserveReloadFolder", [] { return std::make_unique<ReserveReloadFolderCondition>(); });
 	factory->Register("IsInCombat", [] { return std::make_unique<IsInCombatCondition>(); });
 	factory->Register("IsSprinting", [] { return std::make_unique<IsSprintingCondition>(); });
 	factory->Register("IsFirstPerson", [] { return std::make_unique<IsFirstPersonCondition>(); });

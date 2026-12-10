@@ -6593,6 +6593,45 @@ namespace
 		return lower.substr(actorsPos + 7, animPos - (actorsPos + 7));
 	}
 
+	// A built-in reserve reload (Parsing.cpp, AddReserveReloadMod) belongs to
+	// one reload file: the WPNReload beside it. It may replace a clip only
+	// when that clip's AUTHORITATIVELY resolved path is that file. A leaf match,
+	// a display-only authored path, or a recycled clip address must never hand
+	// one weapon's reserve reload to another weapon, view or skeleton.
+	enum class ReserveMatch { kNotBuiltIn, kYes, kUnresolved, kNo };
+	static ReserveMatch ReserveReloadMatch(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
+	{
+		if (!a_info || !a_info->parentSubMod || !a_info->parentSubMod->builtInReserveReload)
+			return ReserveMatch::kNotBuiltIn;
+		if (!a_clip) return ReserveMatch::kNo;
+		{
+			std::shared_lock slock(s_clipRealPathStateMutex);
+			if (!s_clipRealPathAuthoritative.contains(a_clip)) return ReserveMatch::kUnresolved;
+		}
+		std::string path;
+		{
+			std::shared_lock plock(s_clipRealPathMutex);
+			auto it = s_clipRealPathCache.find(a_clip);
+			if (it != s_clipRealPathCache.end()) path = it->second;
+		}
+		if (path.empty()) return ReserveMatch::kUnresolved;
+		// Same validation as DirectSuffixFromCachedPath: the cache entry must
+		// still describe the animation this clip generator names now.
+		const auto clipLeaf = SubgraphGetLeaf(a_clip->animationName.data());
+		if (clipLeaf.empty() || SubgraphGetLeaf(path.c_str()) != clipLeaf) return ReserveMatch::kUnresolved;
+		std::ranges::transform(path, path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		std::ranges::replace(path, '/', '\\');
+		const auto actorsPos = path.find("actors\\");
+		if (actorsPos == std::string::npos) return ReserveMatch::kNo;
+		return path.compare(actorsPos, std::string::npos, a_info->originalPath) == 0 ? ReserveMatch::kYes : ReserveMatch::kNo;
+	}
+	// May this candidate be chosen for this clip now?
+	static bool ReserveReloadAllowed(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
+	{
+		const auto match = ReserveReloadMatch(a_clip, a_info);
+		return match == ReserveMatch::kNotBuiltIn || match == ReserveMatch::kYes;
+	}
+
 	// Skeleton gate for ALL candidate selection: a replacement authored for
 	// one skeleton must never install on a clip playing on another — the
 	// donor's track->bone indices are meaningless there and the result is a
@@ -6608,6 +6647,8 @@ namespace
 	static bool ClaimSkeletonAllowed(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
 	{
 		if (!a_info) return false;
+		// Not opt-in: a built-in reserve reload is tied to its own reload file.
+		if (!ReserveReloadAllowed(a_clip, a_info)) return false;
 		// This protection is deliberately opt-in. A special idle may use a
 		// third-person-authored animation while hosted by the player's first-person
 		// behavior graph, so graph perspective alone can otherwise reject a valid
@@ -6649,26 +6690,6 @@ namespace
 		const auto clipPersp = ClassifyClipPerspective(a_clip, clipPath);
 		if (clipPersp == Perspective::kUnknown) return true;
 		return clipPersp == filePersp;
-	}
-
-	// Guard of the built-in reserve-reload sub-mods: the clip's resolved real
-	// path must be one of the reloads that sub-mod replaces. An unresolved clip
-	// (no 'actors\\' root yet) never passes, so the rule cannot ride a leaf match.
-	static bool ClipPlaysReserveOriginalImpl(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod)
-	{
-		if (!a_clip || !a_subMod) return false;
-		std::string path;
-		{
-			std::shared_lock lock(s_clipRealPathMutex);
-			auto it = s_clipRealPathCache.find(a_clip);
-			if (it == s_clipRealPathCache.end()) return false;
-			path = it->second;
-		}
-		std::ranges::transform(path, path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		std::ranges::replace(path, '/', '\\');
-		const auto actorsPos = path.find("actors\\");
-		if (actorsPos == std::string::npos) return false;
-		return a_subMod->reserveOriginals.contains(path.substr(actorsPos));
 	}
 
 	// Direct path matching: the exact suffix from a clip's previously resolved
@@ -7272,6 +7293,10 @@ namespace
 			}
 			auto* subMod = info->parentSubMod;
 			auto& filter = subMod->trackFilter;
+			if (subMod->builtInReserveReload) {
+				rejectCandidate("built-in reserve reloads replace reload clips only");
+				continue;
+			}
 			if (subMod->IsDisabled()) {
 				rejectCandidate(std::format("submod '{}' is disabled", subMod->GetName()));
 				continue;
@@ -9337,6 +9362,7 @@ namespace
 				for (auto* info : candIt->second) {
 					if (!info || !info->parentSubMod) continue;
 					if (info->parentSubMod->IsDisabled()) continue;
+					if (!ReserveReloadAllowed(a_this, info)) continue;
 					if (!info->parentSubMod->GetConditionSet()) {
 						resolvedSuffix = candidateSuffix;
 						candidatesPtr = &candIt->second;
@@ -9633,7 +9659,8 @@ namespace
 		bool hasPlayOnceCandidate = false;
 		for (auto* info : candidates) {
 			if (info && info->parentSubMod && info->parentSubMod->GetPlayOnceFullBody() &&
-				!info->parentSubMod->IsDisabled()) {
+				!info->parentSubMod->IsDisabled() &&
+				ReserveReloadMatch(a_this, info) != ReserveMatch::kNo) {
 				hasPlayOnceCandidate = true;
 				break;
 			}
@@ -9745,7 +9772,7 @@ namespace
 				// submod had won the initial evaluation.
 				for (auto* info : candidates) {
 					if (info && info->parentSubMod && info->parentSubMod == playOnceLockedWinner &&
-						!info->parentSubMod->IsDisabled()) {
+						!info->parentSubMod->IsDisabled() && ReserveReloadAllowed(a_this, info)) {
 						winningInfo = info;
 						break;
 					}
@@ -9756,7 +9783,7 @@ namespace
 				if (!winningInfo) {
 					for (auto* info : candidates) {
 						if (info && info->parentSubMod && info->parentSubMod->GetPlayOnceFullBody() &&
-							!info->parentSubMod->IsDisabled()) {
+							!info->parentSubMod->IsDisabled() && ReserveReloadAllowed(a_this, info)) {
 							winningInfo = info;
 							break;
 						}
@@ -15046,11 +15073,6 @@ OARClipPerspective GetPlayingClipPerspective(RE::hkbClipGenerator* a_clip)
 
 namespace Hooks
 {
-	bool ClipPlaysReserveOriginal(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod)
-	{
-		return ClipPlaysReserveOriginalImpl(a_clip, a_subMod);
-	}
-
 	// === NotifyAnimationGraphImpl hook via Actor + PlayerCharacter vtables ===
 	// IAnimationGraphManagerHolder::NotifyAnimationGraphImpl is vfunc index 1
 	// on the IAnimationGraphManagerHolder vtable (Actor / PlayerCharacter vtable

@@ -130,14 +130,9 @@ bool IsGraphAnnotationBackupEnabled(const void* a_graph);
 // Returns the number of annotations. MAIN THREAD ONLY.
 size_t CollectClipAnnotations(uintptr_t a_clipHandle, std::vector<std::pair<float, std::string>>& a_out);
 
-class SubMod;
-
 namespace Hooks
 {
 	void Install();
-
-	// True when a_clip's resolved on-disk path is one of a_subMod's reserveOriginals.
-	bool ClipPlaysReserveOriginal(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod);
 
 	namespace AutoReloadSuppression
 	{
