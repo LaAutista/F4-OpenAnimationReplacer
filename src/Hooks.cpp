@@ -7860,11 +7860,20 @@ namespace
 					return;
 				}
 			}
+			// The set was read before the stability check: read it again now, so
+			// the scan uses what the graph holds after the check (the indexed
+			// path below works on the same kind of snapshot, unguarded).
+			auto* liveSet = character->animationBindingSet._ptr;
+			if (!liveSet || IsBadReadPtr(liveSet, 0x20)) return bail("bindingSet null/unreadable (rescan)");
+			const auto* liveBytes = reinterpret_cast<const uint8_t*>(liveSet);
+			auto* const* liveBindings = *reinterpret_cast<uintptr_t* const* const*>(liveBytes + 0x10);
+			const int32_t liveCount = *reinterpret_cast<const int32_t*>(liveBytes + 0x18);
+			if (!liveBindings || liveCount <= 0 || liveCount > 4096) return bail("bindings array invalid (rescan)");
 			auto* cache = AnimationCache::GetSingleton();
 			std::unique_lock bsLock(s_bindingSlotBackupMutex);
-			for (int32_t i = 0; i < bindingCount; ++i) {
-				if (IsBadReadPtr(bindings + i, sizeof(uintptr_t))) break;
-				auto* binding = reinterpret_cast<uint8_t*>(bindings[i]);
+			for (int32_t i = 0; i < liveCount; ++i) {
+				if (IsBadReadPtr(liveBindings + i, sizeof(uintptr_t))) break;
+				auto* binding = reinterpret_cast<uint8_t*>(liveBindings[i]);
 				if (!binding || IsBadReadPtr(binding, 0x20)) continue;
 				auto** slotAddr = reinterpret_cast<RE::hkaAnimation**>(binding + 0x18);
 				auto it = s_bindingSlotBackup.find(slotAddr);
