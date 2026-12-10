@@ -2373,6 +2373,7 @@ namespace
 	{
 		RE::hkaAnimation* clone{ nullptr };
 		RE::hkaAnimation* original{ nullptr };
+		RE::hkbClipGenerator* clip{ nullptr };  // the generator the clone was installed for
 	};
 	static std::shared_mutex s_bindingSlotBackupMutex;
 	static std::unordered_map<RE::hkaAnimation**, BindingSlotBackup> s_bindingSlotBackup;
@@ -9611,6 +9612,33 @@ namespace
 					reinterpret_cast<uintptr_t>(a_this->GetAnimationControlRaw()));
 				s_slotNullLog++;
 			}
+			// A finished play can lose its control (and with it the route to
+			// the slot) before Deactivate runs: in the 3rd-person graph Deactivate
+			// arrives with the next activation, slot already unreachable, and
+			// the clone stays in the shared binding. Every later play of that
+			// binding then runs the leftover clone unmanaged (no re-key while our
+			// clone is in the slot, so no evaluation, no fired annotations, no
+			// ReloadComplete; Roni Glock 3rd person, 2026-12-10). Put the
+			// original back through the slot address recorded at install, once
+			// the clone has played to its end. Same guards as the save-load restore.
+			{
+				std::unique_lock bsLock(s_bindingSlotBackupMutex);
+				for (auto it = s_bindingSlotBackup.begin(); it != s_bindingSlotBackup.end(); ++it) {
+					auto& [slot, bs] = *it;
+					if (bs.clip != a_this) continue;
+					if (!IsBadReadPtr(slot, sizeof(void*)) && *slot == bs.clone && bs.clone &&
+						!IsBadReadPtr(bs.clone, 0x18) &&
+						a_this->GetLocalTime() >= *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(bs.clone) + 0x14) - 0.05f &&
+						bs.original && !IsBadReadPtr(bs.original, sizeof(uintptr_t)) &&
+						IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(bs.original))) {
+						*slot = bs.original;
+						logger::info("[OAR] Play ended without a reachable slot: restored original into shared binding (clipGen={:X})",
+							reinterpret_cast<uintptr_t>(a_this));
+						s_bindingSlotBackup.erase(it);
+					}
+					break;
+				}
+			}
 			reserveScope.exit = "animation slot not ready";
 			return;
 		}
@@ -10430,6 +10458,7 @@ namespace
 							auto& bs = s_bindingSlotBackup[animSlot];
 							bs.clone = replacement;
 							bs.original = originalAnim;
+							bs.clip = a_this;
 						}
 
 						// When playOnceFullBody is active, keep original triggers intact so the
