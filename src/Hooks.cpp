@@ -8878,24 +8878,30 @@ namespace
 		// replacement occupies the slot" and the play runs the leftover
 		// unmanaged (3rd-person reloads, 2026-12-10). Written through this
 		// generator's own live slot; a failed restore keeps the mark. The
-		// generator that installed the clone is skipped while it still owns the
-		// record (a slot that only blinked mid-play); Activate and Deactivate
-		// give the record up.
+		// generator that installed the clone un-marks instead while it still
+		// owns the record (a slot that only blinked mid-play); Activate and
+		// Deactivate give the record up.
 		if (s_anyEndedBackup.load(std::memory_order_relaxed)) {
 			if (auto** liveSlot = a_this->GetAnimationSlot(); liveSlot && *liveSlot) {
 				bool marked = false;
 				{
 					std::shared_lock bsLock(s_bindingSlotBackupMutex);
 					auto it = s_bindingSlotBackup.find(liveSlot);
-					marked = it != s_bindingSlotBackup.end() && it->second.playEnded && it->second.clip != a_this;
+					marked = it != s_bindingSlotBackup.end() && it->second.playEnded;
 				}
 				if (marked) {
 					bool restored = false;
 					{
 						std::unique_lock bsLock(s_bindingSlotBackupMutex);
 						auto it = s_bindingSlotBackup.find(liveSlot);
-						if (it != s_bindingSlotBackup.end() && it->second.playEnded && it->second.clip != a_this) {
-							if (*liveSlot != it->second.clone) {
+						if (it != s_bindingSlotBackup.end() && it->second.playEnded) {
+							if (it->second.clip == a_this) {
+								// Still the owner (no Activate/Deactivate since the install): the slot only blinked.
+								if (*liveSlot == it->second.clone) {
+									it->second.playEnded = false;
+									RecountEndedBackupsLocked();
+								}
+							} else if (*liveSlot != it->second.clone) {
 								s_bindingSlotBackup.erase(it);  // the slot moved on: nothing left to undo
 								RecountEndedBackupsLocked();
 							} else {
@@ -9708,7 +9714,7 @@ namespace
 			// play that installed through this generator is only marked as having
 			// lost its slot (at its end or by interruption); the next generator
 			// of that binding restores it through its own live slot (top of
-			// this hook). This generator itself never does while it owns the record.
+			// this hook). This generator itself un-marks there if its slot comes back.
 			{
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
 				for (auto& [slot, bs] : s_bindingSlotBackup) {
