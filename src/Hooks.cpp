@@ -2377,6 +2377,7 @@ namespace
 		bool playEnded{ false };                // that play lost its slot with the clone still installed (Update restores at the key backfill)
 	};
 	static std::shared_mutex s_bindingSlotBackupMutex;
+	static std::atomic<bool> s_anyEndedBackup{ false };  // some backup is marked playEnded: Update looks for the leftover
 	static std::unordered_map<RE::hkaAnimation**, BindingSlotBackup> s_bindingSlotBackup;
 
 	// Track the active SubMod per clip for firing custom "on end" events at deactivation.
@@ -8885,12 +8886,16 @@ namespace
 				s_clipMatchMemo.erase(a_this);  // suffix (re)set: re-decide
 			}
 			ReloadTrace(a_this, "Update backfilled key", suffix, true);
-			// A clone left in the shared binding by a play that lost its slot
-			// (marked playEnded) is met here by the next generator of that
-			// binding: slot live, key just rebuilt. Put the original back now,
-			// through this generator's own live slot, or the re-key stays
-			// deferred "while our replacement occupies the slot" and the play
-			// runs the leftover unmanaged (3rd-person reloads, 2026-12-10).
+		}
+
+		// A clone left in the shared binding by a play that lost its slot (marked
+		// playEnded) is met by the next generator of that binding. Put the
+		// original back at its first Update with a live slot, before any
+		// matching: otherwise the re-key stays deferred "while our replacement
+		// occupies the slot" and the play runs the leftover unmanaged
+		// (3rd-person reloads, 2026-12-10). Written through this generator's
+		// own live slot; a failed restore keeps the mark.
+		if (s_anyEndedBackup.load(std::memory_order_relaxed)) {
 			if (auto** liveSlot = a_this->GetAnimationSlot(); liveSlot && *liveSlot) {
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
 				if (auto it = s_bindingSlotBackup.find(liveSlot);
@@ -8905,6 +8910,9 @@ namespace
 							reinterpret_cast<uintptr_t>(a_this));
 					}
 				}
+				bool any = false;
+				for (auto& [slot, bs] : s_bindingSlotBackup) any = any || bs.playEnded;
+				if (!any) s_anyEndedBackup.store(false, std::memory_order_relaxed);
 			}
 		}
 
@@ -9653,18 +9661,17 @@ namespace
 			{
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
 				for (auto& [slot, bs] : s_bindingSlotBackup) {
-					if (bs.clip == a_this) bs.playEnded = true;
+					if (bs.clip == a_this) { bs.playEnded = true; s_anyEndedBackup.store(true, std::memory_order_relaxed); }
 				}
 			}
 			reserveScope.exit = "animation slot not ready";
 			return;
 		}
-		// The slot is live: if it holds a clone we installed, this generator is
-		// the one playing it now, and that play has not lost its binding.
+		// The slot is live and holds the clone this generator installed: its
+		// play has not lost the slot after all.
 		{
 			std::unique_lock bsLock(s_bindingSlotBackupMutex);
-			if (auto it = s_bindingSlotBackup.find(animSlot); it != s_bindingSlotBackup.end() && *animSlot == it->second.clone) {
-				it->second.clip = a_this;
+			if (auto it = s_bindingSlotBackup.find(animSlot); it != s_bindingSlotBackup.end() && it->second.clip == a_this && *animSlot == it->second.clone) {
 				it->second.playEnded = false;
 			}
 		}
@@ -11316,7 +11323,7 @@ namespace
 			{
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
 				for (auto& [slot, bs] : s_bindingSlotBackup) {
-					if (bs.clip == a_this) bs.playEnded = true;
+					if (bs.clip == a_this) { bs.playEnded = true; s_anyEndedBackup.store(true, std::memory_order_relaxed); }
 				}
 			}
 			if (s_gameFullyLoaded.load()) {
