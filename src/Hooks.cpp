@@ -2374,7 +2374,7 @@ namespace
 		RE::hkaAnimation* clone{ nullptr };
 		RE::hkaAnimation* original{ nullptr };
 		RE::hkbClipGenerator* clip{ nullptr };  // the generator the clone was installed for
-		bool playEnded{ false };                // that play lost its binding with the clone still installed (see the scrub)
+		bool playEnded{ false };                // that play lost its slot with the clone still installed (Update restores at the key backfill)
 	};
 	static std::shared_mutex s_bindingSlotBackupMutex;
 	static std::unordered_map<RE::hkaAnimation**, BindingSlotBackup> s_bindingSlotBackup;
@@ -7829,85 +7829,6 @@ namespace
 				OAR_VLOG("[OAR-Scrub] bail: bindIdx {} out of range [0,{}) (clipGen={:X})",
 					bindIdx, bindingCount, reinterpret_cast<uintptr_t>(a_this));
 			}
-			// A fresh generator can arrive without a binding index (3rd-person
-			// reloads: always -1 here), so its binding cannot be picked out.
-			// Restore instead every binding of this live set whose clone was
-			// left by a play marked as ended (Update, slot-not-ready branch).
-			// Player graphs only, and never while the graph is being rebuilt:
-			// the async loader rewires this array on the IO thread then (same
-			// guard as the weapon-change teardown in Activate). The flags are
-			// read on the graph whose set is scanned (both player graphs are
-			// checked: PlayerAnimGraphIsRebuilding covers the cached one), and
-			// the sticky stamp covers the load that continues after the flags
-			// drop. Marked entries simply wait for a later, stable activation.
-			if (a_playerGraphIndex < 0) return;
-			{
-				bool rebuilding = PlayerAnimGraphIsRebuilding();
-				const auto graphAddr = reinterpret_cast<std::uintptr_t>(
-					playerManager->graph[static_cast<uint32_t>(a_playerGraphIndex)].get());
-				const auto hkGraph = IsBadReadPtr(reinterpret_cast<void*>(graphAddr), 0x378 + sizeof(void*)) ? 0 :
-					*reinterpret_cast<std::uintptr_t*>(graphAddr + 0x378);  // root hkbBehaviorGraph
-				if (!hkGraph || hkGraph < 0x10000 || IsBadReadPtr(reinterpret_cast<void*>(hkGraph), 0x1B0)) {
-					return bail("scanned graph unreadable");
-				}
-				if (*reinterpret_cast<const uint8_t*>(hkGraph + 0x1AC) != 0 ||
-					*reinterpret_cast<const uint8_t*>(hkGraph + 0x1AD) != 0) {
-					s_lastRebuildSeenSec.store(s_tfNowSec.load(std::memory_order_relaxed), std::memory_order_relaxed);
-					rebuilding = true;
-				}
-				if (rebuilding || (s_tfNowSec.load(std::memory_order_relaxed) -
-						s_lastRebuildSeenSec.load(std::memory_order_relaxed)) < 0.75f) {
-					return bail("graph rebuilding or just rebuilt: scan deferred");
-				}
-			}
-			// The set was read before the stability check: read it again now, so
-			// the scan uses what the graph holds after the check (the indexed
-			// path below works on the same kind of snapshot, unguarded).
-			auto* liveSet = character->animationBindingSet._ptr;
-			if (!liveSet || IsBadReadPtr(liveSet, 0x20)) return bail("bindingSet null/unreadable (rescan)");
-			const auto* liveBytes = reinterpret_cast<const uint8_t*>(liveSet);
-			auto* const* liveBindings = *reinterpret_cast<uintptr_t* const* const*>(liveBytes + 0x10);
-			const int32_t liveCount = *reinterpret_cast<const int32_t*>(liveBytes + 0x18);
-			if (!liveBindings || liveCount <= 0 || liveCount > 4096) return bail("bindings array invalid (rescan)");
-			auto* cache = AnimationCache::GetSingleton();
-			std::unique_lock bsLock(s_bindingSlotBackupMutex);
-			{
-				int marked = 0;
-				for (auto& [slot, bs] : s_bindingSlotBackup) marked += bs.playEnded ? 1 : 0;
-				if (marked > 0) {
-					OAR_VLOG("[OAR-Scrub] unindexed scan: {} bindings, {} backups, {} marked (clipGen={:X}, playerGraph={})",
-						liveCount, s_bindingSlotBackup.size(), marked, reinterpret_cast<uintptr_t>(a_this), a_playerGraphIndex);
-					for (auto& [slot, bs] : s_bindingSlotBackup) {
-						if (bs.playEnded) OAR_VLOG("[OAR-Scrub]   marked slot={:X}", reinterpret_cast<uintptr_t>(slot));
-					}
-					for (int32_t i = 0; i < liveCount && i < 64; ++i) {
-						if (IsBadReadPtr(liveBindings + i, sizeof(uintptr_t)) || !liveBindings[i]) continue;
-						OAR_VLOG("[OAR-Scrub]   binding {} slot={:X}", i, reinterpret_cast<uintptr_t>(liveBindings[i]) + 0x18);
-					}
-				}
-			}
-			for (int32_t i = 0; i < liveCount; ++i) {
-				if (IsBadReadPtr(liveBindings + i, sizeof(uintptr_t))) break;
-				auto* binding = reinterpret_cast<uint8_t*>(liveBindings[i]);
-				if (!binding || IsBadReadPtr(binding, 0x20)) continue;
-				auto** slotAddr = reinterpret_cast<RE::hkaAnimation**>(binding + 0x18);
-				auto it = s_bindingSlotBackup.find(slotAddr);
-				if (it == s_bindingSlotBackup.end() || !it->second.playEnded) continue;
-				if (*slotAddr != it->second.clone) {
-					s_bindingSlotBackup.erase(it);  // the slot moved on: nothing left to undo
-					continue;
-				}
-				if (!cache->IsOurReplacement(*slotAddr)) continue;
-				auto* orig = cache->GetOriginalFromReplacement(*slotAddr);
-				if (!orig || IsBadReadPtr(orig, sizeof(uintptr_t)) ||
-					!IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
-					continue;  // keep the backup: the pre-load pass may still undo it
-				}
-				*slotAddr = orig;
-				s_bindingSlotBackup.erase(it);
-				logger::info("[OAR] Activation: restored the original left by an ended play (binding {}, clipGen={:X})",
-					i, reinterpret_cast<uintptr_t>(a_this));
-			}
 			return;
 		}
 		if (IsBadReadPtr(bindings + bindIdx, sizeof(uintptr_t))) return bail("binding entry unreadable");
@@ -8964,6 +8885,27 @@ namespace
 				s_clipMatchMemo.erase(a_this);  // suffix (re)set: re-decide
 			}
 			ReloadTrace(a_this, "Update backfilled key", suffix, true);
+			// A clone left in the shared binding by a play that lost its slot
+			// (marked playEnded) is met here by the next generator of that
+			// binding: slot live, key just rebuilt. Put the original back now,
+			// through this generator's own live slot, or the re-key stays
+			// deferred "while our replacement occupies the slot" and the play
+			// runs the leftover unmanaged (3rd-person reloads, 2026-12-10).
+			if (auto** liveSlot = a_this->GetAnimationSlot(); liveSlot && *liveSlot) {
+				std::unique_lock bsLock(s_bindingSlotBackupMutex);
+				if (auto it = s_bindingSlotBackup.find(liveSlot);
+					it != s_bindingSlotBackup.end() && it->second.playEnded && *liveSlot == it->second.clone) {
+					auto* cache = AnimationCache::GetSingleton();
+					auto* orig = cache->IsOurReplacement(*liveSlot) ? cache->GetOriginalFromReplacement(*liveSlot) : nullptr;
+					if (orig && !IsBadReadPtr(orig, sizeof(uintptr_t)) &&
+						IsPlausibleGameAnimVtable(*reinterpret_cast<uintptr_t*>(orig))) {
+						*liveSlot = orig;
+						s_bindingSlotBackup.erase(it);
+						logger::info("[OAR] Restored the original left by an ended play (clipGen={:X})",
+							reinterpret_cast<uintptr_t>(a_this));
+					}
+				}
+			}
 		}
 
 		if (!memoNoMatch && suffix.empty()) return;
@@ -9705,10 +9647,9 @@ namespace
 			// ReloadComplete; Roni Glock 3rd person, 2026-12-10). Nothing is
 			// written from here - the remembered slot address may be dead. The
 			// play that installed through this generator is only marked as having
-			// lost its binding (at its end or by interruption); the next
-			// activation's binding-set scrub, which reaches the binding through
-			// the live graph, restores it. A play that gets its slot back is
-			// un-marked below.
+			// lost its slot (at its end or by interruption); the next generator
+			// of that binding restores it through its own live slot (key
+			// backfill above). A play that gets its slot back is un-marked below.
 			{
 				std::unique_lock bsLock(s_bindingSlotBackupMutex);
 				for (auto& [slot, bs] : s_bindingSlotBackup) {
@@ -10545,8 +10486,6 @@ namespace
 							bs.original = originalAnim;
 							bs.clip = a_this;
 							bs.playEnded = false;
-							OAR_VLOG("[OAR-Scrub] install: slot={:X} clipGen={:X} bindIdx={}", reinterpret_cast<uintptr_t>(animSlot),
-								reinterpret_cast<uintptr_t>(a_this), a_this->animationBindingIndex);
 						}
 
 						// When playOnceFullBody is active, keep original triggers intact so the
