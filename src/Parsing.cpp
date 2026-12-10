@@ -191,6 +191,125 @@ namespace Parsing
 		return owners;
 	}
 
+	// Tactical Reload layout, read where the weapon mod put it: a WPNReloadReserve.hkx (some packs:
+	// WPNReloadTactical.hkx) beside a WPNReload.hkx becomes a replacement of that reload while the player's
+	// magazine is not empty. One built-in sub-mod per skeleton root, because the animation cache is keyed by
+	// (suffix, sub-mod) and both views share a suffix. The ReserveReloadFolder condition ties each file to
+	// its own folder. Converted OAR packs keep winning through their higher priority.
+	// Limit: only the same-folder pair is handled; a weapon whose reserve reload lives in another of its
+	// subgraph folders is not found.
+	static void AddReserveReloadMod(const std::filesystem::path& a_meshesPath, const OAR::BA2::Index& a_archiveIndex,
+		int& a_modCount, int& a_subModCount, int& a_animCount)
+	{
+		if (!Settings::GetSingleton()->bAutoReserveReloads) return;
+
+		static constexpr std::string_view kLeaves[] = { "\\wpnreloadreserve.hkx", "\\wpnreloadtactical.hkx" };
+		static constexpr std::string_view kMeshes = "meshes\\";
+		struct Source
+		{
+			int rank;                    // loose before archived, Reserve before Tactical
+			std::filesystem::path disk;  // empty when archived
+			std::string dataRel;         // "meshes\actors\...\wpnreloadreserve.hkx", lowercase
+		};
+		std::map<std::string, Source> found;  // reload it replaces (after Meshes\, lowercase) -> reserve file
+
+		auto consider = [&](const std::string& a_dataRel, const std::filesystem::path& a_disk) {
+			for (int leaf = 0; leaf < 2; ++leaf) {
+				if (!a_dataRel.ends_with(kLeaves[leaf])) continue;
+				if (!a_dataRel.starts_with("meshes\\actors\\") ||
+					a_dataRel.find("\\animations\\") == std::string::npos ||
+					a_dataRel.find("\\openanimationreplacer\\") != std::string::npos) return;
+				auto original = a_dataRel.substr(kMeshes.size(), a_dataRel.size() - kMeshes.size() - kLeaves[leaf].size());
+				original += "\\wpnreload.hkx";
+				const int rank = (a_disk.empty() ? 2 : 0) + leaf;
+				auto [it, inserted] = found.try_emplace(std::move(original), Source{ rank, a_disk, a_dataRel });
+				if (!inserted && rank < it->second.rank) it->second = Source{ rank, a_disk, a_dataRel };
+				return;
+			}
+		};
+
+		try {
+			const auto actorsPath = a_meshesPath / "actors";
+			if (std::filesystem::exists(actorsPath)) {
+				for (auto& entry : std::filesystem::recursive_directory_iterator(actorsPath,
+					std::filesystem::directory_options::skip_permission_denied))
+				{
+					if (!entry.is_regular_file()) continue;
+					consider(Utils::NormalizePath(std::filesystem::path("meshes") / ExtractPathAfterMeshes(entry.path())),
+						entry.path());
+				}
+			}
+		} catch (const std::filesystem::filesystem_error& e) {
+			logger::error("[OAR] Reserve reloads: filesystem error scanning loose files: {}", e.what());
+		}
+		for (const auto& entry : a_archiveIndex.GetEntries()) {
+			consider(entry.path, {});
+		}
+		if (found.empty()) return;
+
+		static const nlohmann::json kConfig = nlohmann::json::parse(R"({
+			"description": "Built-in: plays the weapon mod's own WPNReloadReserve / WPNReloadTactical while the magazine is not empty.",
+			"interruptible": false, "replaceOnLoop": false, "replaceOnEcho": true,
+			"playOnceFullBody": true, "replaceAnnotations": true,
+			"conditions": [
+				{ "condition": "ReserveReloadFolder" },
+				{ "condition": "IsForm", "Form": { "pluginName": "Fallout4.esm", "formID": "0x14" } },
+				{ "condition": "CurrentMagazineAmmo", "negated": true, "comparison": 0,
+				  "numericValue": { "type": "Static", "value": 0.0 } }
+			]
+		})");
+		// Below any pack a user installs (the converter writes 3000, a bare folder is 0).
+		static constexpr int32_t kPriority = -100000;
+
+		const auto modPath = a_meshesPath.parent_path() / "F4SE" / "Plugins" / "OpenAnimationReplacer" / "Reserve Reloads";
+		auto mod = std::make_unique<ReplacerMod>("Reserve reloads (automatic)", modPath);
+		auto* oar = OpenAnimationReplacer::GetSingleton();
+
+		std::map<std::string, SubMod*> subModByRoot;
+		for (auto& [original, source] : found) {
+			// "actors\<root>\animations\..." -> <root>, e.g. "character\_1stperson"
+			const auto rootEnd = original.find("\\animations\\");
+			std::string root = original.substr(7, rootEnd - 7);
+
+			auto& subMod = subModByRoot[root];
+			if (!subMod) {
+				std::string folderName = root;
+				std::ranges::replace(folderName, '\\', ' ');
+				auto owned = std::make_unique<SubMod>(root, kPriority, modPath / folderName);
+				ParseSubModConfigFromJson(owned.get(), kConfig);
+				owned->builtInReserveReload = true;
+				subMod = owned.get();
+				mod->AddSubMod(std::move(owned));
+				++a_subModCount;
+			}
+			subMod->reserveOriginals.insert(original);
+
+			const std::string replacementPath = source.dataRel.substr(source.dataRel.find("animations\\"));
+			auto replacement = std::make_unique<ReplacementAnimation>(original, replacementPath, -1, subMod);
+
+			ReplacementAnimFileInfo fileInfo;
+			fileInfo.originalPath = original;
+			fileInfo.replacementPath = replacementPath;
+			fileInfo.absoluteDiskPath = source.disk.string();
+			fileInfo.archiveResource = source.disk.empty();
+			if (fileInfo.archiveResource) fileInfo.resourcePath = source.dataRel;
+			fileInfo.parentSubMod = subMod;
+			fileInfo.replacementAnim = replacement.get();
+			oar->AddReplacementFileInfo(original, fileInfo);
+
+			subMod->AddReplacementAnimation(replacement.get());
+			oar->AddOwnedAnimation(std::move(replacement));
+			oar->loadingParsedAnims.fetch_add(1);
+			++a_animCount;
+		}
+
+		logger::info("[OAR] Reserve reloads: {} found beside a WPNReload ({} skeleton root(s)); they play while the magazine is not empty",
+			found.size(), subModByRoot.size());
+		mod->SortSubMods();
+		++a_modCount;
+		oar->AddReplacerMod(std::move(mod));
+	}
+
 	void ParseAllMods()
 	{
 		RegisterAllConditions();
@@ -315,6 +434,8 @@ namespace Parsing
 					s_archiveOnlySubModCount, archiveModCount);
 			}
 		}
+
+		AddReserveReloadMod(meshesPath, archiveIndex, modCount, subModCount, animCount);
 
 		auto elapsed = std::chrono::high_resolution_clock::now() - start;
 		auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();

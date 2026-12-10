@@ -137,6 +137,13 @@ public:
 	BlendCurve blendCurve{ BlendCurve::kQuadratic };
 	float deactivationDelay{ 0.0f };
 	bool playOnceFullBody{ false };
+	// Built-in reserve-reload rule (Parsing.cpp): its files are the weapon mod's
+	// own, in the weapon's own folder. Never file-redirected, and only ever
+	// claimed by a clip of the same skeleton root.
+	bool builtInReserveReload{ false };
+	// The reloads this built-in sub-mod replaces: lowercase paths after Meshes\,
+	// e.g. "actors\character\_1stperson\animations\scar\wpnreload.hkx".
+	std::unordered_set<std::string> reserveOriginals;
 	// Full-body AND track-filtered replacements. When the replacement animation
 	// is SHORTER than the original it replaces, the clip's state would otherwise
 	// stay active for the original's (longer) duration — the original's leftover

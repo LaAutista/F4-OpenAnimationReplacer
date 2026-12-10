@@ -6651,6 +6651,26 @@ namespace
 		return clipPersp == filePersp;
 	}
 
+	// Guard of the built-in reserve-reload sub-mods: the clip's resolved real
+	// path must be one of the reloads that sub-mod replaces. An unresolved clip
+	// (no 'actors\\' root yet) never passes, so the rule cannot ride a leaf match.
+	static bool ClipPlaysReserveOriginalImpl(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod)
+	{
+		if (!a_clip || !a_subMod) return false;
+		std::string path;
+		{
+			std::shared_lock lock(s_clipRealPathMutex);
+			auto it = s_clipRealPathCache.find(a_clip);
+			if (it == s_clipRealPathCache.end()) return false;
+			path = it->second;
+		}
+		std::ranges::transform(path, path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		std::ranges::replace(path, '/', '\\');
+		const auto actorsPos = path.find("actors\\");
+		if (actorsPos == std::string::npos) return false;
+		return a_subMod->reserveOriginals.contains(path.substr(actorsPos));
+	}
+
 	// Direct path matching: the exact suffix from a clip's previously resolved
 	// (authoritative) real path. Leaf-validated against the clip's current
 	// authored animation name — a recycled clip-generator address can carry a
@@ -15026,6 +15046,11 @@ OARClipPerspective GetPlayingClipPerspective(RE::hkbClipGenerator* a_clip)
 
 namespace Hooks
 {
+	bool ClipPlaysReserveOriginal(RE::hkbClipGenerator* a_clip, const SubMod* a_subMod)
+	{
+		return ClipPlaysReserveOriginalImpl(a_clip, a_subMod);
+	}
+
 	// === NotifyAnimationGraphImpl hook via Actor + PlayerCharacter vtables ===
 	// IAnimationGraphManagerHolder::NotifyAnimationGraphImpl is vfunc index 1
 	// on the IAnimationGraphManagerHolder vtable (Actor / PlayerCharacter vtable
@@ -16970,6 +16995,11 @@ namespace Hooks
 					}
 					// A disabled submod's file must not win the redirect either.
 					if (info.parentSubMod && info.parentSubMod->IsDisabled()) {
+						continue;
+					}
+					// A built-in reserve reload is conditional (rounds left); the
+					// redirect is not, and would replace the empty reload as well.
+					if (info.parentSubMod && info.parentSubMod->builtInReserveReload) {
 						continue;
 					}
 					s_fileRedirectMap[lowerKey] = info.replacementPath;
