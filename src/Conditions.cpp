@@ -908,12 +908,9 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 	auto activeGraphOf = [](RE::Actor* a_actor) -> const void* {
 		RE::BSTSmartPointer<RE::BSAnimationGraphManager> mgr;
 		if (!a_actor->GetAnimationGraphManagerImpl(mgr) || !mgr) return nullptr;
-		// try_lock: never wait for the manager here, OAR's own locks may be held.
-		if (!mgr->updateLock.try_lock()) return nullptr;
+		RE::BSAutoLock lock{ mgr->updateLock };  // recursive for the owning thread
 		const auto index = mgr->activeGraph;
-		const void* graph = index < mgr->graph.size() ? mgr->graph[index].get() : nullptr;
-		mgr->updateLock.unlock();
-		return graph;
+		return index < mgr->graph.size() ? mgr->graph[index].get() : nullptr;
 	};
 	const void* answeringGraph = activeGraphOf(actor);
 	{
@@ -956,7 +953,11 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 	// the weapon's own count decides; in the last-round race the graph read
 	// exists for, that starts the replacement and the entry-grace
 	// re-evaluation in the Update hook ends it, as before that read existed.
-	if (weaponID != 0 && ammoSource[0] == 'g') {
+	if (ammoSource[0] == 'g' && !answeringGraph) {
+		// Nobody can say which graph answered: the weapon's own count decides.
+		ammoCount = weaponDataAmmo;
+		ammoSource = "weaponData (graph unidentified)";
+	} else if (weaponID != 0 && ammoSource[0] == 'g') {
 		struct GraphAmmoSource
 		{
 			RE::TESFormID actor, weapon;
@@ -971,11 +972,7 @@ bool CurrentMagazineAmmoCondition::EvaluateImpl(RE::TESObjectREFR* a_refr, RE::h
 		const GraphAmmoSource source{ actor->GetFormID(), weaponID, weaponInstance, answeringGraph,
 			GetPlayingClipPerspective(a_clipGen) };
 		std::scoped_lock lock{ s_lock };
-		if (!answeringGraph) {
-			// Nobody can say which graph answered: the weapon's own count decides.
-			ammoCount = weaponDataAmmo;
-			ammoSource = "weaponData (graph unidentified)";
-		} else if (ammoCount > 0.0f) {
+		if (ammoCount > 0.0f) {
 			s_haveLive = true;
 			s_live = source;
 		} else if (weaponDataAmmo > 0.0f && !(s_haveLive && s_live == source)) {

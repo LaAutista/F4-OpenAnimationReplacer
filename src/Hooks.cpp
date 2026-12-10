@@ -2347,6 +2347,10 @@ namespace
 	static std::shared_mutex s_bindingSuffixMutex;
 	static std::unordered_map<const RE::hkaAnimation*, std::string> s_bindingRealPath;
 
+	// Built-in reserve reloads: the file a clip resolved to in the current play (see ReserveReloadMatch).
+	static std::shared_mutex s_reservePlayMutex;
+	static std::unordered_map<RE::hkbClipGenerator*, std::string> s_reservePlayPath;
+
 	// Save-load restore keyed by the BINDING SLOT rather than the clip.
 	//
 	// WHY: the hkbClipGenerator instances die on a mid-session save load
@@ -4137,6 +4141,10 @@ void ClearClipRuntimeState()
 	{
 		std::unique_lock lock(s_clipRealPathMutex);
 		s_clipRealPathCache.clear();
+	}
+	{
+		std::unique_lock lock(s_reservePlayMutex);
+		s_reservePlayPath.clear();
 	}
 	{
 		std::unique_lock lock(s_clipRealPathStateMutex);
@@ -6618,8 +6626,6 @@ namespace
 		std::optional<std::string> pathAfterActors;  // lowercase, from "actors\"; empty = not resolved
 	};
 	enum class ReserveMatch { kNotBuiltIn, kYes, kUnresolved, kNo };
-	static std::shared_mutex s_reservePlayMutex;
-	static std::unordered_map<RE::hkbClipGenerator*, std::string> s_reservePlayPath;
 	static ReserveMatch ReserveReloadMatch(RE::hkbClipGenerator* a_clip, const ReplacementAnimFileInfo* a_info)
 	{
 		if (!a_info || !a_info->parentSubMod || !a_info->parentSubMod->builtInReserveReload)
@@ -9827,7 +9833,7 @@ namespace
 				} else if (!winningInfo) {
 					for (auto* info : candidates) {
 						if (info && info->parentSubMod && info->parentSubMod->GetPlayOnceFullBody() &&
-							!info->parentSubMod->IsDisabled() && ReserveReloadAllowed(a_this, info)) {
+							!info->parentSubMod->IsDisabled() && !info->parentSubMod->builtInReserveReload) {
 							winningInfo = info;
 							break;
 						}
