@@ -6616,13 +6616,14 @@ namespace
 		static inline thread_local ReserveUpdateScope* current = nullptr;
 		ReserveUpdateScope(RE::hkbClipGenerator* a_clip, const RE::hkbContext* a_context) :
 			clip(a_clip), context(a_context), previous(current) { current = this; }
-		~ReserveUpdateScope() { current = previous; }
+		~ReserveUpdateScope();
 		ReserveUpdateScope(const ReserveUpdateScope&) = delete;
 		ReserveUpdateScope& operator=(const ReserveUpdateScope&) = delete;
 
 		RE::hkbClipGenerator* clip;
 		const RE::hkbContext* context;
 		ReserveUpdateScope* previous;
+		const char* exit = nullptr;  // why Update left before evaluating candidates (verbose log only)
 		std::optional<std::string> pathAfterActors;  // lowercase, from "actors\"; empty = not resolved
 	};
 	enum class ReserveMatch { kNotBuiltIn, kYes, kUnresolved, kNo };
@@ -8686,6 +8687,28 @@ namespace
 		}
 	}
 
+	// Verbose only: say why a reload clip's Update ended before candidates were evaluated, once per change.
+	ReserveUpdateScope::~ReserveUpdateScope()
+	{
+		current = previous;
+		if (!exit || !Settings::GetSingleton()->bVerboseLogging) return;
+		std::string suffix;
+		{
+			std::shared_lock lock(s_clipSuffixMutex);
+			if (auto it = s_clipSuffixCache.find(clip); it != s_clipSuffixCache.end()) suffix = it->second;
+		}
+		if (!suffix.ends_with("wpnreload")) return;
+		static std::mutex s_lock;
+		static std::unordered_map<RE::hkbClipGenerator*, const char*> s_last;
+		std::scoped_lock lock{ s_lock };
+		if (s_last.size() > 512) s_last.clear();
+		auto& last = s_last[clip];
+		if (last == exit) return;
+		last = exit;
+		logger::info("[OAR-ReloadExit] '{}' clipGen={:X} t={:.3f}: {}", suffix, reinterpret_cast<uintptr_t>(clip),
+			clip->GetLocalTime(), exit);
+	}
+
 	void hkbClipGenerator_Update(RE::hkbClipGenerator* a_this, const RE::hkbContext* a_context, float a_timestep)
 	{
 		ReserveUpdateScope reserveScope(a_this, a_context);
@@ -9107,6 +9130,7 @@ namespace
 				}
 			}
 			perfUpdate.Split(OARPerf::kUpdateNoMatch);
+			reserveScope.exit = "memo: no match";
 			return;
 		}
 
@@ -9202,6 +9226,7 @@ namespace
 							auto& attempts = s_clipRealPathAttempts[a_this];
 							if (attempts < kDirectPathDeferFrames) {
 								++attempts;
+								reserveScope.exit = "direct path: deferring (player clip)";
 								return;
 							}
 						}
@@ -9210,6 +9235,7 @@ namespace
 						// briefly rather than risk a wrong leaf-guess install.
 						std::unique_lock slock(s_clipRealPathStateMutex);
 						++s_clipRealPathAttempts[a_this];
+						reserveScope.exit = "direct path: attribution attempt";
 						return;
 					}
 					// Attribution exhausted: non-player clip — fall through to
@@ -9251,6 +9277,7 @@ namespace
 			if (leafIt == s_leafToFullSuffixes.end() || leafIt->second.empty()) {
 				RecordMatchDecision(a_this, MatchDecision::kNoRegistration);
 				perfUpdate.Split(OARPerf::kUpdateNoMatch);
+				reserveScope.exit = "no registration for suffix";
 				return;
 			}
 
@@ -9259,6 +9286,7 @@ namespace
 				// Conditions and annotations for this clip would run against the
 				// wrong actor. Skip this frame; the owner resolves on a later one.
 				LogUnresolvedClipActor("multi-match", a_this);
+				reserveScope.exit = "multi-match: owner unresolved";
 				return;
 			}
 
@@ -9517,6 +9545,7 @@ namespace
 				RE::TESObjectREFR* cleanRefr = ResolveClipOwner(a_this, a_context);
 				uint32_t cleanActorID = cleanRefr ? cleanRefr->GetFormID() : 0;
 				ActiveReplacementTracker::GetSingleton()->Remove(cleanActorID, leafName);
+				reserveScope.exit = "cleanup: no candidates";
 				return;
 			}
 
@@ -9538,6 +9567,7 @@ namespace
 				RecordMatchDecision(a_this, MatchDecision::kNoRegistration);
 				// Perf: attribute this call to the "no replacement" negative path.
 				perfUpdate.Split(OARPerf::kUpdateNoMatch);
+				reserveScope.exit = "no candidates for resolved suffix";
 				return;
 			}
 			candidatesPtr = &infoIt->second;
@@ -9559,6 +9589,7 @@ namespace
 					reinterpret_cast<uintptr_t>(a_this->GetAnimationControlRaw()));
 				s_slotNullLog++;
 			}
+			reserveScope.exit = "animation slot not ready";
 			return;
 		}
 
@@ -9643,6 +9674,7 @@ namespace
 							reinterpret_cast<uintptr_t>(current));
 						s_recoveryFailLog++;
 					}
+					reserveScope.exit = "original recovery failed";
 					return;
 				}
 				// orphanAnnotOnly: no valid original is expected (the game
@@ -9664,6 +9696,7 @@ namespace
 					resolvedSuffix, reinterpret_cast<uintptr_t>(a_this));
 				s_noOrigLog++;
 			}
+			reserveScope.exit = "no original animation";
 			return;
 		}
 
@@ -9674,6 +9707,7 @@ namespace
 			// AND the delivery target of every fired annotation (sounds, graph
 			// events such as ReloadComplete). An unresolved owner means skip.
 			LogUnresolvedClipActor("update/replace", a_this);
+			reserveScope.exit = "clip owner unresolved";
 			return;
 		}
 		// Event-log attribution data (only while a log window is open).
