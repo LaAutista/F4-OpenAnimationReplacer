@@ -27,6 +27,8 @@ next to the normal one, and OAR could play it directly instead of needing each m
   NPCs were not tested.
 - Last-round auto-reload armed in third person but did not start a reload; pressing reload refilled the magazine.
   That helper is unchanged from v1.1.15. Stock DLL behaviour was not compared.
+  The test profile had Modern Weapon Behavior 3.0 loaded (bullet in the chamber and semi-auto hold on), which also
+  acts on reloads and the trigger at the last round: a conflict is likely but not proven (no run without it).
 - Verbose logging has two extra line types, `[OAR-ReloadExit]` and `[OAR-ReloadTrace]`, used to find the
   third-person problem.
 
